@@ -1,4 +1,4 @@
-import { percentileSorted, ratio, score, stats } from './metrics'
+import { adjustedTime, percentileSorted, ratio, score, stats, type Adjusted } from './metrics'
 import { TARGET, timingBands, timingDefaults, type KeyEvent, type Play, type TimingBand, type TimingScale, type WordResult } from './types'
 
 export type CompareMode = 'session' | 'past' | 'bigram'
@@ -52,6 +52,8 @@ export function replay(play: Play, scale = timingDefaults) {
   const durations: number[] = []
   const firsts: number[] = []
   let n = 0, k = 0, m = 0
+  const adjusted: Adjusted = { steps: 0, ms: 0, misses: 0 }
+  const normal = play.session.mode === 'normal'
   const words = play.results.map((row, index) => {
     const word = play.words[index]
     const elapsed = wordElapsed(row)
@@ -65,8 +67,15 @@ export function replay(play: Play, scale = timingDefaults) {
       k += row.k
       m += row.m
     }
-    const perWord = score(row.complete ? row.n : 0, row.k, row.m, elapsed)
-    const cumulative = row.complete ? score(n, k, m, cumulativeMs) : null
+    const effective = adjustedTime(row)
+    const individual = normal && effective !== null ? { steps: row.n - 1, ms: effective, misses: row.m } : undefined
+    if (individual) {
+      adjusted.steps += individual.steps
+      adjusted.ms += individual.ms
+      adjusted.misses += individual.misses
+    }
+    const perWord = score(row.complete ? row.n : 0, row.k, row.m, elapsed, individual)
+    const cumulative = row.complete ? score(n, k, m, cumulativeMs, normal ? adjusted : undefined) : null
     let previous: KeyEvent | null = null
     let misses: KeyEvent[] = []
     const keys: ReplayKey[] = []
@@ -89,7 +98,7 @@ export function replay(play: Play, scale = timingDefaults) {
       keys.push({ position: misses[0].position ?? keys.length, key: null, previous: previous?.input ?? null,
         interval: null, hold: null, rollover: null, misses })
     }
-    return { word, row, keys, elapsed, first, firstCorrect, perWord, cumulative, cumulativeMs, cumulativeMiss: row.complete ? m : null,
+    return { word, row, keys, elapsed, effective, first, firstCorrect, perWord, cumulative, cumulativeMs, cumulativeMiss: row.complete ? m : null,
       progress: row.complete ? ratio(n, play.session.status === 'complete' ? play.session.n : TARGET) : null }
   })
   const summary = stats(durations)
@@ -105,8 +114,8 @@ export function replay(play: Play, scale = timingDefaults) {
   const missLoss = median !== null && median > 0 ? intervals.reduce((sum, x) =>
     sum + (x.key.misses.length ? loss(x.key.interval!) : 0), 0) : null
   const estimate = (saved: number | null, mistakes: number) =>
-    play.session.status === 'complete' && saved !== null && play.session.elapsed !== null ?
-      score(play.session.n, play.session.k, mistakes, play.session.elapsed - saved).score : null
+    normal && play.session.status === 'complete' && saved !== null ?
+      score(n, k, mistakes, null, { ...adjusted, ms: Math.max(0, adjusted.ms - saved), misses: mistakes }).score : null
   return { words, summary, p95, firstTotal, firstShare, stalls, stallLoss, missLoss,
     noStalls: estimate(stallLoss, play.session.m), noMisses: estimate(missLoss, 0) }
 }
@@ -127,7 +136,7 @@ const distribution = (values: number[]): Distribution => {
     median: percentileSorted(values, .5) }
 }
 export type CompareRequest = {
-  date: number; scoreVersion: string; wordIds: string[]; bigrams: string[]; positions: string[]
+  date: number; scoreVersion: string | null; wordIds: string[]; bigrams: string[]; positions: string[]
 }
 export function comparisonRequest(play: Play, words: ReplayWord[]): CompareRequest {
   const bigrams = new Set<string>()
@@ -152,13 +161,15 @@ export function collectComparison(request: CompareRequest) {
   let plays = 0
   return {
     add(play: Play) {
-      if (play.session.date >= request.date) return
+      if (play.session.mode !== 'normal' || play.session.date >= request.date) return
       plays++
       const results = new Map(play.results.map(row => [row.order, row]))
       if (play.session.scoreVersion === request.scoreVersion) {
         for (const row of play.results) {
           if (!row.complete || !words.has(row.wordId)) continue
-          const result = score(row.n, row.k, row.m, wordElapsed(row)).score
+          const ms = adjustedTime(row)
+          if (ms === null) continue
+          const result = score(row.n, row.k, row.m, wordElapsed(row), { steps: row.n - 1, ms, misses: row.m }).score
           if (result !== null && result > (bestScores.get(row.wordId) ?? -Infinity)) bestScores.set(row.wordId, result)
         }
       }

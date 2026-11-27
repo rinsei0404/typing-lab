@@ -1,12 +1,19 @@
-import type { Metrics } from './types'
+import type { Metrics, WordResult } from './types'
 
 export function ratio(a: number, b: number) { return b > 0 ? a / b : null }
-export function score(n: number, k: number, m: number, elapsedMs: number | null): Metrics {
+export type Adjusted = { steps: number; ms: number; misses: number }
+export function adjustedTime(row: WordResult) {
+  if (!row.complete || row.firstAttemptAt === null || row.lastCorrectAt === null) return null
+  const start = Math.max(row.displayAt, row.firstAttemptAt)
+  return Math.max(0, row.lastCorrectAt - start) + Math.max(0, start - row.displayAt - 1000)
+}
+export function score(n: number, k: number, m: number, elapsedMs: number | null, adjusted?: Adjusted): Metrics {
   const wpm = elapsedMs !== null ? ratio(60_000 * k, elapsedMs) : null
   const nwpm = elapsedMs !== null && n > 0 ? ratio(60_000 * n, elapsedMs) : null
   const accuracy = ratio(k, k + m)
-  const nAccuracy = n > 0 ? ratio(n, n + m) : null
-  return { wpm, nwpm, accuracy, nAccuracy, score: nwpm !== null && nAccuracy !== null ? nwpm * nAccuracy ** 3 : null }
+  const nAccuracy = n > 0 ? ratio(n, n + (adjusted?.misses ?? m)) : null
+  const anwpm = adjusted && adjusted.steps > 0 ? ratio(60_000 * adjusted.steps, adjusted.ms) : null
+  return { wpm, nwpm, anwpm, accuracy, nAccuracy, score: anwpm !== null && nAccuracy !== null ? anwpm * nAccuracy ** 3 : null }
 }
 export function internalRate(count: number, start: number | null, end: number | null) {
   return count > 1 && start !== null && end !== null ? ratio(60_000 * (count - 1), end - start) : null

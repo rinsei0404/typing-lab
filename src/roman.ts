@@ -99,11 +99,12 @@ export class RomanInput {
   private cursors: Cursor[]
   path = ''
   complete = false
-  constructor(readonly graph: RomanGraph) {
+  constructor(readonly graph: RomanGraph, private preferredPath?: string) {
     this.cursors = graph.edges[0].map(e => ({ remaining: e.keys, next: e.next }))
   }
   get candidates() { return [...new Set(this.cursors.map(c => c.remaining[0]))] }
   get display() {
+    if (this.preferredPath?.startsWith(this.path)) return this.preferredPath
     const c = this.cursors[0]
     return this.path + (c ? c.remaining + this.graph.display[c.next] : '')
   }

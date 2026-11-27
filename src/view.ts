@@ -32,7 +32,7 @@ export function options(rows: [string, string][], selected: string) {
   return rows.map(([id, label]) => '<option value="' + esc(id) + '"' + (id === selected ? ' selected' : '') + '>' + esc(label) + '</option>').join('')
 }
 export const series = {
-  score: ['Score', 1], wpm: ['WPM', 1], nwpm: ['NWPM', 1],
+  score: ['Score', 1], anwpm: ['ANWPM', 1], wpm: ['WPM', 1], nwpm: ['NWPM', 1],
   accuracy: ['Accuracy (%)', 100], nAccuracy: ['NAccuracy (%)', 100],
   rkpm: ['RKPM', 1], nrkpm: ['NRKPM', 1],
   initial: ['初打鍵 (ms)', 1], firstCorrect: ['初正打鍵 (ms)', 1],

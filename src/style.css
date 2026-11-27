@@ -94,6 +94,14 @@ progress::-moz-progress-bar { background: var(--heat); }
 .controls:last-child { margin-bottom: 0; }
 label { font-size: 13px; font-weight: 640; }
 label > input:not([type="checkbox"]), label > select { display: block; margin-top: 4px; }
+#question-controls { min-width: 0; margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
+#question-controls legend { padding-inline: 5px; font-weight: 650; }
+#question-controls p { margin-block: 6px; }
+#practice-form #practice-start { margin-top: 10px; }
+#practice-targets {
+  display: block; margin-top: 4px; padding: 6px 9px; width: min(16rem, 100%);
+  border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); font: inherit;
+}
 input:not([type=checkbox]), select { border: 1px solid var(--line); background: var(--paper); color: var(--ink); border-radius: 7px; padding: 7px 9px; max-width: 100%; }
 input[type=checkbox] { accent-color: var(--active); }
 input[type=number] { width: 92px; }

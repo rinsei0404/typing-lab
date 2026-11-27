@@ -52,8 +52,14 @@ def go(page, route):
     page.locator("nav [data-nav=" + route + "]").click()
 
 
+def select_question_modes(page, *modes):
+    for mode in ("words", "simple", "short", "long"):
+        page.locator(f'[data-question-mode="{mode}"]').set_checked(mode in modes)
+    page.evaluate("document.activeElement.blur()")
 
-def check_migration(browser, play):
+
+
+def check_version_isolation(browser, play):
     context = browser.new_context(offline=True)
     context.add_init_script(script="""
       window.seeded = new Promise((resolve, reject) => {
@@ -83,7 +89,7 @@ def check_migration(browser, play):
     page.evaluate("window.seeded")
     expect(page.locator("#begin")).to_be_enabled()
     result = page.evaluate("""() => new Promise((resolve, reject) => {
-      const req = indexedDB.open('typing-lab', 2);
+      const req = indexedDB.open('typing-lab-v03', 3);
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;
@@ -93,9 +99,20 @@ def check_migration(browser, play):
         tx.oncomplete = () => { db.close(); resolve([fastest.result, events.result]); };
       };
     })""")
-    assert result == [len(play["words"]), len(play["events"])], result
+    assert result == [0, 0], result
+    legacy = page.evaluate("""() => new Promise((resolve, reject) => {
+      const req = indexedDB.open('typing-lab', 1);
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const count = db.transaction('events').objectStore('events').count();
+        count.onsuccess = () => { db.close(); resolve(count.result); };
+        count.onerror = () => reject(count.error);
+      };
+    })""")
+    assert legacy == len(play["events"]), legacy
     go(page, "history")
-    expect(page.locator("#history-count")).to_have_text("1–1 / 1")
+    expect(page.locator("#data")).to_contain_text("プレー記録がありません")
     context.close()
 
 def main():
@@ -113,6 +130,7 @@ def main():
 
         page.goto(URL)
         expect(page.locator("#begin")).to_be_enabled()
+        select_question_modes(page, "simple")
         if os.getenv("TYPING_SCREENSHOT"):
             page.screenshot(path=os.getenv("TYPING_SCREENSHOT"))
         start(page)
@@ -207,7 +225,7 @@ def main():
         broken = folder / "broken.json"
         broken.write_text(json.dumps({"format": "typing-lab", "version": 999, "plays": []}))
         page.locator("#restore-file").set_input_files(broken)
-        expect(page.locator("#notice")).to_contain_text("形式 v1")
+        expect(page.locator("#notice")).to_contain_text("形式 v2")
         expect(page.locator("#backup")).to_be_enabled()
         page.locator("#restore-file").set_input_files(original)
         expect(page.locator("#notice")).to_contain_text("重複スキップ 4 件")
@@ -225,11 +243,12 @@ def main():
         restored = export_backup(page, folder / "restored.json")
         assert restored == backup
         print("PASS offline gameplay, analysis, exports and restore")
-        check_migration(browser, second)
-        print("PASS IndexedDB schema v1 → v2 with event preservation and fastest-cache rebuild")
+        check_version_isolation(browser, second)
+        print("PASS v0.3 IndexedDB starts independently and leaves legacy data intact")
 
         small = folder / "small.json"
         small.write_text(json.dumps({"version": "short", "words": [{"text": "練習", "reading": "れんしゅう"}]}))
+        page.locator("#deck-mode").select_option("simple")
         page.locator("#deck-file").set_input_files(small)
         expect(page.locator("#notice")).to_contain_text("300")
         go(page, "home")
@@ -242,7 +261,7 @@ def main():
             page.locator("#append-deck").click()
         chooser.value.set_files(small)
         expect(page.locator("#notice")).to_contain_text("1 件追加")
-        expect(page.locator(".panel").filter(has_text="出題データ")).to_contain_text("61 問")
+        expect(page.locator(".panel").filter(has_text="出題データ")).to_contain_text("単文 101 問")
 
         bulk = []
         for i in range(160):

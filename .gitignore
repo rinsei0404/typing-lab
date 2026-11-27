@@ -46,3 +46,7 @@ play-data/
 !/package-lock.json
 !/tsconfig.json
 !/data/sample.json
+!/data/words.json
+!/data/simple.json
+!/data/short.json
+!/data/long.json

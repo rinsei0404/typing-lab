@@ -1,5 +1,5 @@
-export const GAME_VERSION = '0.2.0'
-export const SCORE_VERSION = '1'
+export const GAME_VERSION = '0.3.1'
+export const SCORE_VERSION = '2'
 export const ROMAN_VERSION = '1'
 export const TARGET = 300
 
@@ -14,27 +14,38 @@ export const timingDefaults: TimingScale = {
   colors: { fast: '#4ab0b0', normal: '#89958d', slow: '#f0b544', slower: '#ed784d', stall: '#d35085' }
 }
 
+export type PlayMode = 'normal' | 'practice'
+export const questionModes = ['words', 'simple', 'short', 'long'] as const
+export type QuestionMode = typeof questionModes[number]
+export type QuestionFilter = { modes: QuestionMode[]; length: { min: number; max: number } | null }
+export type PracticeStyle = 'focus' | 'combined' | 'applied'
+export type PracticePlan = { targets: string[]; style: PracticeStyle; count: number; density: number }
+export type TapSound = { enabled: boolean; volume: number }
 export type Settings = {
   theme: 'light' | 'dark' | 'system'
-  sound: boolean
+  correctSound: TapSound
+  missSound: TapSound
+  countdown: number
   preferences: Record<string, string>
   live?: boolean
   timing?: TimingScale
 }
 export const defaults: Settings = {
-  theme: 'light', sound: false, live: true, preferences: { し: 'si', ち: 'ti', つ: 'tu' }
+  theme: 'light', correctSound: { enabled: false, volume: .3 }, missSound: { enabled: true, volume: .3 },
+  countdown: 3, live: true, preferences: { し: 'si', ち: 'ti', つ: 'tu' }
 }
-export type Word = { id: string; text: string; reading: string; min: number; version: string }
+export type Word = { id: string; text: string; reading: string; min: number; version: string; questionMode?: QuestionMode }
 export type Metrics = {
-  wpm: number | null; nwpm: number | null; accuracy: number | null
+  wpm: number | null; nwpm: number | null; anwpm: number | null; accuracy: number | null
   nAccuracy: number | null; score: number | null
 }
 export type FocusMark = { time: number; type: 'blur' | 'hidden' | 'pagehide' }
 export type Session = Metrics & {
-  id: string; date: number; status: 'complete' | 'interrupted'
+  id: string; date: number; status: 'complete' | 'interrupted'; mode: PlayMode; practice: PracticePlan | null
+  questions?: QuestionFilter
   reason: 'target' | 'escape' | 'focus' | 'pool'
   elapsed: number | null; n: number; k: number; m: number
-  gameVersion: string; scoreVersion: string; romanVersion: string; settings: Settings
+  gameVersion: string; scoreVersion: string | null; romanVersion: string; settings: Settings
   start: number | null; end: number; timeOrigin: number; focus: FocusMark[]
   initial: number | null; firstCorrect: number | null
   rkpm: number | null; nrkpm: number | null
@@ -44,8 +55,8 @@ export type Session = Metrics & {
 export type WordResult = {
   sessionId: string; wordId: string; order: number; n: number
   switchAt: number; displayAt: number; frameBeforePaint: number | null; followingFrame: number | null
-  firstAt: number | null; firstCorrectAt: number | null; lastCorrectAt: number | null
-  path: string; k: number; m: number; complete: boolean
+  firstAt: number | null; firstAttemptAt: number | null; firstCorrectAt: number | null; lastCorrectAt: number | null
+  offeredPath: string | null; path: string; k: number; m: number; complete: boolean
   rkpm: number | null; nrkpm: number | null
 }
 export type KeyInput = {

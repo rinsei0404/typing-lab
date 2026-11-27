@@ -1,6 +1,6 @@
 import { RomanInput } from './roman'
-import { internalRate, mean, score } from './metrics'
-import { GAME_VERSION, ROMAN_VERSION, SCORE_VERSION, TARGET, type FocusMark, type KeyEvent, type KeyInput, type Play, type Settings, type WordResult } from './types'
+import { adjustedTime, internalRate, mean, score, type Adjusted } from './metrics'
+import { GAME_VERSION, ROMAN_VERSION, SCORE_VERSION, TARGET, type FocusMark, type KeyEvent, type KeyInput, type Play, type PracticePlan, type QuestionFilter, type Settings, type WordResult } from './types'
 import type { Prompt } from './words'
 
 type Hooks = {
@@ -13,6 +13,7 @@ export class Recorder {
   completedK = 0
   completedM = 0
   completedWords = 0
+  adjusted: Adjusted = { steps: 0, ms: 0, misses: 0 }
   events: KeyEvent[] = []
   results: WordResult[] = []
   focus: FocusMark[] = []
@@ -22,7 +23,8 @@ export class Recorder {
   private held = new Map<string, KeyEvent>()
 
   constructor(readonly id: string, readonly date: number, readonly timeOrigin: number,
-    readonly settings: Settings, private prompts: Prompt[], private hooks: Hooks) {}
+    readonly settings: Settings, private prompts: Prompt[], private hooks: Hooks, readonly practice: PracticePlan | null = null,
+    readonly questions?: QuestionFilter) {}
 
   get word() { return this.results.at(-1) }
   get heldCount() { return this.held.size }
@@ -37,10 +39,11 @@ export class Recorder {
     const row: WordResult = {
       sessionId: this.id, wordId: prompt.word.id, order, n: prompt.word.min,
       switchAt, displayAt: switchAt, frameBeforePaint: null, followingFrame: null,
-      firstAt: null, firstCorrectAt: null, lastCorrectAt: null, path: '',
+      firstAt: null, firstAttemptAt: null, firstCorrectAt: null, lastCorrectAt: null, path: '',
+      offeredPath: this.practice ? (prompt.preferredPath ?? prompt.graph.display[0]) : null,
       k: 0, m: 0, complete: false, rkpm: null, nrkpm: null
     }
-    this.input = new RomanInput(prompt.graph)
+    this.input = new RomanInput(prompt.graph, prompt.preferredPath)
     this.results.push(row)
     this.hooks.show(prompt, row, this.input)
   }
@@ -96,6 +99,7 @@ export class Recorder {
       event.judgment = 'control'
       return event
     }
+    active.firstAttemptAt ??= Math.max(key.time, active.displayAt)
     if (!state.push(normalized)) {
       event.judgment = 'miss'
       active.m++
@@ -104,7 +108,7 @@ export class Recorder {
 
     event.judgment = 'correct'
     event.path = state.path
-    const acceptedAt = Math.max(key.time, active.displayAt, active.lastCorrectAt ?? 0)
+    const acceptedAt = Math.max(key.time, active.displayAt, active.firstAttemptAt, active.lastCorrectAt ?? 0)
     active.firstCorrectAt ??= acceptedAt
     active.lastCorrectAt = acceptedAt
     active.path = state.path
@@ -117,7 +121,10 @@ export class Recorder {
     this.completedK += active.k
     this.completedM += active.m
     this.completedWords++
-    if (this.completedN >= TARGET) this.stop('target', acceptedAt)
+    this.adjusted.steps += active.n - 1
+    this.adjusted.ms += adjustedTime(active) ?? 0
+    this.adjusted.misses += active.m
+    if (this.practice ? this.completedWords >= this.practice.count : this.completedN >= TARGET) this.stop('target', acceptedAt)
     else if (this.results.length >= this.prompts.length) this.stop('pool', acceptedAt)
     else this.nextWord()
     return event
@@ -130,9 +137,11 @@ export class Recorder {
     const m = this.results.reduce((sum, w) => sum + w.m, 0)
     return {
       session: {
-        ...score(this.completedN, k, m, elapsed), id: this.id, date: this.date, settings: this.settings,
+        ...score(this.completedN, k, m, elapsed, this.practice ? undefined : this.adjusted),
+        id: this.id, date: this.date, settings: this.settings, mode: this.practice ? 'practice' : 'normal', practice: this.practice,
+        ...(this.questions ? { questions: this.questions } : {}),
         status: this.reason === 'target' ? 'complete' : 'interrupted', reason: this.reason,
-        gameVersion: GAME_VERSION, scoreVersion: SCORE_VERSION, romanVersion: ROMAN_VERSION,
+        gameVersion: GAME_VERSION, scoreVersion: this.practice ? null : SCORE_VERSION, romanVersion: ROMAN_VERSION,
         n: this.completedN, k, m, elapsed, start, end: this.endedAt, timeOrigin: this.timeOrigin, focus: this.focus,
         initial: mean(this.results.map(w => w.firstAt === null ? null : w.firstAt - w.displayAt)),
         firstCorrect: mean(this.results.map(w => w.firstCorrectAt === null ? null : w.firstCorrectAt - w.displayAt)),

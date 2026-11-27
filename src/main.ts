@@ -1,13 +1,18 @@
 import { createAnalysis, type Analysis } from './analysis'
-import { csv } from './backup'
+import { BACKUP_FORMAT, BACKUP_VERSION, csv } from './backup'
 import { clearRecords, getPlay, openDB, personalBest, pref, savePlay, savePref, sessionsIn, settingsFromDB } from './db'
 import { score, stats } from './metrics'
 import { comparisonRequest, replay, validTiming, type Comparison } from './replay'
 import { bandTitles, renderReplay } from './result-view'
 import { Recorder } from './play'
+import { createPracticeIndex, practiceDefaults, practiceSet, type PracticeIndex } from './practice'
+import { practiceButton, practiceDetails, practiceLabels, setupPractice, targetLabel } from './practice-view'
+import { bindQuestions, describeQuestions, questionControls, questionWarning, showQuestionAvailability } from './question-view'
+import type { PracticeReport, WeaknessReport } from './practice-report'
 import { preferenceOptions } from './roman'
-import { defaults, TARGET, timingBands, timingDefaults, type KeyInput, type Play, type Session, type Settings, type TimingScale } from './types'
-import { prepareDeck, randomSet, sampleDeck } from './words'
+import { defaults, questionModes, SCORE_VERSION, TARGET, timingBands, timingDefaults, type KeyInput, type Play, type PlayMode, type PracticePlan,
+  type QuestionFilter, type QuestionMode, type Session, type Settings, type TimingScale } from './types'
+import { defaultDecks, defaultQuestions, filterDeck, modeLabels, prepareDeck, prepareDecks, randomSet, validQuestions, type Prompt } from './words'
 import { chart, download, el, empty, esc, head, keyboard, labelKey, matrix, metric, num, options, percent, series, table, unit,
   type KeyMetric, type PairMetric, type Series } from './view'
 import type { Job } from './worker'
@@ -15,11 +20,21 @@ import type { Job } from './worker'
 declare const __WORKER_SOURCE__: string
 const screen = el('screen')
 const nav = document.querySelector('nav')!
-type Page = 'home' | 'play' | 'result' | 'history' | 'keys' | 'grams' | 'words' | 'settings'
+type Page = 'home' | 'practice' | 'play' | 'result' | 'history' | 'keys' | 'grams' | 'words' | 'settings'
 let page: Page = 'home'
 let settings: Settings = structuredClone(defaults)
-let rawDeck: unknown = sampleDeck
-let deck = prepareDeck(rawDeck, settings.preferences)
+let rawDecks: Record<QuestionMode, unknown> = defaultDecks
+let deck: Prompt[] = []
+let questions = structuredClone(defaultQuestions)
+let practiceIndex: { source: Prompt[]; key: string; promise: Promise<PracticeIndex> } | null = null
+let settingsDeckMode: QuestionMode = 'words'
+let historyQuestionMode = 'all'
+let historyLength = 'all'
+let historyMin = 10
+let historyMax = 20
+let practiceDraft = structuredClone(practiceDefaults)
+let analysisMode: PlayMode = 'normal'
+let ignoreStartSpace = false
 let ready = false
 let recorder: Recorder | null = null
 let play: Play | null = null
@@ -92,6 +107,7 @@ function enter(next: Page) {
     else a.removeAttribute('aria-current')
   }
   if (next === 'home') home()
+  else if (next === 'practice') practiceScreen()
   else if (next === 'history') historyScreen()
   else if (next === 'keys' || next === 'grams' || next === 'words') analysisScreen(next)
   else if (next === 'settings') settingsScreen()
@@ -104,45 +120,105 @@ document.querySelector('.top')!.addEventListener('click', (event) => {
   enter(a.dataset.nav as Page)
 })
 function home() {
-  const length = deck.reduce((sum, x) => sum + x.word.min, 0)
   screen.innerHTML = `<section class="panel arena">
     <div class="arena-top"><span class="arena-status">ローマ字タイピング</span><span id="db-ready">${storageState()}</span></div>
     <div class="arena-center intro">
       <h1>タイピング計測</h1>
-      <p class="muted">正規化スコアで記録を競い、打鍵ログから苦手な並びを調べる。</p>
-      <button class="primary" id="begin" ${!ready || length < TARGET ? 'disabled' : ''}>プレーを開始</button>
+      <p class="muted">速度と正確さを測り、打鍵ログを苦手な並びの練習に活かす。</p>
+      <button class="primary" id="begin" disabled>プレーを開始</button>
       <div class="hint"><kbd>Space</kbd> で開始、<kbd>Esc</kbd> で中断</div>
     </div>
-    <div class="arena-foot"><span>ランダム出題 · 最短打鍵数 ${TARGET}</span><span>問題集 ${esc(deck[0]?.word.version)} · ${deck.length} 問</span></div>
+    <div class="arena-foot"><span>ランダム出題 · 最短打鍵数 ${TARGET}</span></div>
   </section>
-  ${length < TARGET ? '<div class="panel danger">問題集の最短打鍵数が合計300に届きません。設定から問題集を交換してください。</div>' : ''}
-  <div class="metrics">${metric('総合自己ベスト', num(best))}${metric('開始前カウントダウン', '3 秒')}${metric('入力音', settings.sound ? 'ON' : 'OFF')}</div>`
-  el<HTMLButtonElement>('begin').onclick = () => begin()
+  <section class="panel">${questionControls(questions)}</section>
+  <div class="metrics">${metric('総合自己ベスト', num(best))}${metric('開始前カウントダウン', settings.countdown + ' 秒')}
+    ${metric('ミス音', settings.missSound.enabled ? 'ON' : 'OFF')}</div>`
+  const button = el<HTMLButtonElement>('begin')
+  button.onclick = () => begin()
+  bindQuestions(screen, filter => {
+    rememberQuestions(filter)
+    const pool = filterDeck(deck, filter)
+    const keys = pool.reduce((sum, p) => sum + p.word.min, 0)
+    const warning = questionWarning(filter) || (ready && keys < TARGET ?
+      pool.length ? '該当問題の最短打鍵数が合計300に届きません。' : '条件に該当する問題がありません。' : '')
+    showQuestionAvailability(screen, pool.length, keys, warning)
+    button.disabled = !ready || Boolean(warning)
+  })
 }
-function begin(event?: KeyboardEvent) {
+function rememberQuestions(filter: QuestionFilter) {
+  const previous = JSON.stringify(questions)
+  questions = filter
+  if (ready && validQuestions(filter) && JSON.stringify(filter) !== previous)
+    void savePref('question-filter', filter).catch(error => notify(message(error)))
+}
+function indexForDeck(filter: QuestionFilter, pool = filterDeck(deck, filter)) {
+  const key = JSON.stringify(filter)
+  if (practiceIndex?.source !== deck || practiceIndex.key !== key) {
+    const pause = () => new Promise<void>(resolve => {
+      const resume = () => { if (recorder) setTimeout(resume, 100); else resolve() }
+      setTimeout(resume, 0)
+    })
+    practiceIndex = { source: deck, key, promise: createPracticeIndex(pool, pause) }
+  }
+  return practiceIndex.promise
+}
+function practiceScreen() {
+  if (!ready) { screen.innerHTML = head('苦手特化練習') + empty('問題集を読み込み中…'); return }
+  setupPractice(screen, practiceDraft, questions, filter => {
+    rememberQuestions(filter)
+    const pool = filterDeck(deck, filter)
+    const keys = pool.reduce((sum, p) => sum + p.word.min, 0)
+    showQuestionAvailability(screen, pool.length, keys, questionWarning(filter) ||
+      (pool.length ? '' : '条件に該当する問題がありません。'))
+    return indexForDeck(filter, pool)
+  }, draft => { practiceDraft = draft }, startPractice,
+    runJob<WeaknessReport>({ type: 'weaknesses', stall: settings.timing?.stall ?? timingDefaults.stall }, true))
+}
+function startPractice(plan: PracticePlan, filter = questions) {
+  if (!ready || isLocked()) return
+  const warning = questionWarning(filter)
+  if (warning) { notify(warning); return }
+  if (settings.correctSound.enabled || settings.missSound.enabled) void enableAudio()
+  const token = generation
+  void indexForDeck(filter).then(index => {
+    if (token !== generation || isLocked()) return
+    const selected = practiceSet(index, plan)
+    practiceDraft = plan
+    begin(plan, selected, filter)
+  }).catch(error => { if (token === generation) notify(message(error)) })
+}
+screen.addEventListener('click', event => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-practice]')
+  if (button) startPractice({ ...practiceDefaults, targets: [button.dataset.practice!] })
+})
+function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter = questions) {
   if (!ready || isLocked()) return
   let selected
-  try { selected = randomSet(deck) } catch (error) { notify(message(error)); return }
-  if (settings.sound) {
-    try { audio ??= new AudioContext(); void audio.resume().catch(() => {}) } catch { audio = null }
-  }
+  const warning = questionWarning(filter)
+  if (warning) { notify(warning); return }
+  try { selected = prepared ?? randomSet(filterDeck(deck, filter)) } catch (error) { notify(message(error)); return }
+  if (settings.correctSound.enabled || settings.missSound.enabled) void enableAudio()
   enter('play')
   nav.inert = true
   const showLive = settings.live !== false
+  const goal = practice?.count ?? TARGET
+  const fields = [...(practice ? [] : [['score', '暫定 Score'], ['anwpm', 'ANWPM']]),
+    ['wpm', 'WPM'], ['nwpm', 'NWPM'], ['accuracy', '正確率'], ['time', '経過'], ['words', '完了ワード']]
   screen.innerHTML = `<section id="play" class="panel arena">
-    <div class="arena-top"><span id="play-status" class="arena-status">準備</span><span class="mini-number" id="progress-label" ${showLive ? '' : 'hidden'}>0 / ${TARGET}</span></div>
-    <progress id="progress" ${showLive ? '' : 'hidden'} max="${TARGET}" value="0" aria-label="完了したワードの最短打鍵数"></progress>
+    <div class="arena-top"><span id="play-status" class="arena-status">準備</span><span class="mini-number" id="progress-label" ${showLive ? '' : 'hidden'}>0 / ${goal}</span></div>
+    <progress id="progress" ${showLive ? '' : 'hidden'} max="${goal}" value="0" aria-label="${practice ? '完了問題数' : '完了したワードの最短打鍵数'}"></progress>
     <div class="arena-center"><div id="counter" class="countdown"></div>
       <div id="prompt" hidden><div id="japanese" class="jp"></div><div id="roman" class="roma"><span id="typed" class="done"></span><span id="current" class="current"></span><span id="tail"></span></div></div>
     </div>
     <div class="live-summary" ${showLive ? '' : 'hidden'}>
       <div class="live-stats">
-        ${[['score', '暫定 Score'], ['wpm', 'WPM'], ['nwpm', 'NWPM'], ['accuracy', '正確率'], ['time', '経過'], ['words', '完了ワード']].map(([id, label]) =>
+        ${fields.map(([id, label]) =>
           '<div><span>' + label + '</span><b id="live-' + id + '" class="numeric">—</b></div>').join('')}
         <div><span>全ミス</span><b id="live-misses" class="numeric">MISS 0</b></div>
-      </div><div class="hint live-note">スコア・速度・正確率は完了ワードが対象</div>
+      </div><div class="hint live-note">${practice ? '速度・正確率は完了ワードが対象' : 'スコア・速度・正確率は完了ワードが対象'}</div>
     </div>
-    <div class="arena-foot"><span class="hint">${showLive ? '最短打鍵 ' + TARGET + ' で完走' : ''}</span><button id="end-play" type="button" tabindex="-1"><kbd>Esc</kbd> 中断</button></div>
+    <div class="arena-foot"><span class="hint">${practice ? practiceLabels[practice.style] + ' · ' +
+      esc(practice.targets.map(targetLabel).join(' / ')) : showLive ? '最短打鍵 ' + TARGET + ' で完走' : ''}</span><button id="end-play" type="button" tabindex="-1"><kbd>Esc</kbd> 中断</button></div>
   </section>`
   const progress = el<HTMLProgressElement>('progress')
   const progressLabel = el('progress-label')
@@ -187,36 +263,35 @@ function begin(event?: KeyboardEvent) {
         })
       })
     }
-  })
+  }, practice, structuredClone(filter))
   recorder = currentRecorder
   if (showLive) {
-    const values = ['score', 'wpm', 'nwpm', 'accuracy', 'time', 'words'].map(id => el('live-' + id))
+    const values = fields.map(([id]) => el('live-' + id))
     const updateLive = () => {
       if (currentRecorder.phase !== 'play') return
       const start = currentRecorder.results[0].displayAt
       const elapsed = Math.max(0, performance.now() - start)
       const { completedN, completedK, completedM, completedWords } = currentRecorder
-      const snapshot = completedWords ? score(completedN, completedK, completedM, elapsed) : null
-      const text = [num(snapshot?.score), num(snapshot?.wpm), num(snapshot?.nwpm),
+      const snapshot = completedWords ? score(completedN, completedK, completedM, elapsed, practice ? undefined : currentRecorder.adjusted) : null
+      const text = [...(practice ? [] : [num(snapshot?.score), num(snapshot?.anwpm)]), num(snapshot?.wpm), num(snapshot?.nwpm),
         percent(snapshot?.accuracy), num(elapsed / 1000) + ' s', String(completedWords)]
       for (const [index, node] of values.entries()) {
         if (node.textContent !== text[index]) node.textContent = text[index]
       }
       if (completedWords !== completedRendered) {
         completedRendered = completedWords
-        progress.value = completedN
-        progressLabel.textContent = completedN + ' / ' + TARGET
+        progress.value = practice ? completedWords : completedN
+        progressLabel.textContent = progress.value + ' / ' + goal
       }
     }
     liveTimer = setInterval(updateLive, 125)
   }
-  if (event) currentRecorder.capture('keydown', keyInput(event))
   const abort = () => {
     currentRecorder.stop('escape', performance.now())
     finish()
   }
   el('end-play').onclick = abort
-  const target = performance.now() + 3000
+  const target = performance.now() + settings.countdown * 1000
   const countdown = () => {
     const remaining = target - performance.now()
     if (remaining <= 0) currentRecorder.begin()
@@ -266,7 +341,8 @@ function begin(event?: KeyboardEvent) {
         roman.classList.remove('error')
         paint()
       }
-      if (settings.sound) tone(wrong)
+      const sound = wrong ? settings.missSound : settings.correctSound
+      if (sound.enabled) tone(wrong, sound.volume)
     }
     if (currentRecorder.phase === 'finish') finish()
   }
@@ -296,23 +372,45 @@ function keyInput(e: KeyboardEvent): KeyInput {
     shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey, composing: e.isComposing
   }
 }
-function tone(wrong: boolean) {
-  if (audio?.state !== 'running') return
+async function enableAudio() {
+  try {
+    audio ??= new AudioContext()
+    if (audio.state !== 'running') await audio.resume()
+  } catch { audio = null }
+}
+function tone(wrong: boolean, volume: number) {
+  if (audio?.state !== 'running' || volume <= 0) return
   const osc = audio.createOscillator()
   const gain = audio.createGain()
   const t = audio.currentTime
-  osc.frequency.value = wrong ? 185 : 550
-  gain.gain.setValueAtTime(.035, t)
-  gain.gain.exponentialRampToValueAtTime(.001, t + .035)
+  const duration = wrong ? .045 : .035
+  osc.frequency.value = wrong ? 260 : 550
+  gain.gain.setValueAtTime(0, t)
+  gain.gain.linearRampToValueAtTime(.12 * volume, t + .003)
+  gain.gain.linearRampToValueAtTime(0, t + duration)
   osc.connect(gain).connect(audio.destination)
   osc.start(t)
-  osc.stop(t + .04)
+  osc.stop(t + duration)
 }
 window.addEventListener('keydown', e => {
-  if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.altKey || e.metaKey || isLocked() ||
+  if (e.code !== 'Space') return
+  if (ignoreStartSpace && e.repeat) { e.preventDefault(); e.stopImmediatePropagation(); return }
+  if (e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || isLocked() ||
       (e.target instanceof HTMLElement && e.target.closest('input, select, textarea, button, summary, [contenteditable]'))) return
-  if (page === 'home' || page === 'result') { e.preventDefault(); begin(e) }
+  if (page !== 'home' && page !== 'result') return
+  e.preventDefault()
+  e.stopImmediatePropagation()
+  ignoreStartSpace = true
+  if (page === 'result' && play) repeatPlay(play)
+  else begin()
 }, true)
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space' && ignoreStartSpace) {
+    ignoreStartSpace = false
+    e.stopImmediatePropagation()
+  }
+}, true)
+window.addEventListener('blur', () => { ignoreStartSpace = false })
 
 async function saveResult() {
   if (!play || pendingSave) return
@@ -322,7 +420,8 @@ async function saveResult() {
     play.session = await savePlay(play)
     resultSaved = true
     cache = null
-    if (play.session.status === 'complete') best = Math.max(best ?? 0, play.session.score ?? 0)
+    if (play.session.status === 'complete' && play.session.mode === 'normal' && play.session.score !== null)
+      best = Math.max(best ?? 0, play.session.score)
   } catch (error) {
     notify('保存できませんでした。' + message(error))
   } finally {
@@ -337,12 +436,27 @@ function resultScreen() {
   const reasons = { target: '完走', escape: '途中終了', focus: 'フォーカス喪失で中断', pool: '問題不足で中断' }
   const delta = s.status === 'complete' && s.score !== null && s.priorBest !== null ? s.score - s.priorBest : null
   const running = pendingSave ? '保存中…' : resultSaved ? '保存済み' : '未保存'
+  if (s.practice) {
+    screen.innerHTML = head('練習結果', practiceLabels[s.practice.style] + ' · ' + reasons[s.reason] + ' · ' + running) +
+      '<p class="hint">' + esc(describeQuestions(s.questions)) + '</p>' +
+      '<div id="practice-details">' + empty(pendingSave ? '練習記録を保存中…' : '練習記録を分析中…') + '</div>' + resultControls()
+    bindResultControls(shown)
+    if (pendingSave) return
+    const token = generation
+    void runJob<PracticeReport>({ type: 'practice-report', play: shown }, true).then(report => {
+      if (token === generation) el('practice-details').innerHTML = practiceDetails(report)
+    }, error => {
+      if (token === generation) el('practice-details').innerHTML = empty(message(error))
+    })
+    return
+  }
   const context = `過去最速 ${s.historicalWords} 問 / 今回で補完 ${s.fallbackWords} 問。反映前の記録を使用。`
   screen.innerHTML = head('プレー結果', reasons[s.reason] + ' · ' + running) + `
+    <p class="hint">${esc(describeQuestions(s.questions))}。問題の長さや出題モードが違うとスコアの比較に影響します。</p>
     <div class="metrics">
-      ${metric('Score', num(s.score), true)}${metric('NWPM', num(s.nwpm))}${metric('WPM', num(s.wpm))}
+      ${metric('Score', num(s.score), true)}${metric('ANWPM', num(s.anwpm))}${metric('NWPM', num(s.nwpm))}${metric('WPM', num(s.wpm))}
       ${metric('Accuracy', percent(s.accuracy))}${metric('NAccuracy', percent(s.nAccuracy))}
-      ${metric('自己ベストとの差', delta === null ? '—' : (delta > 0 ? '+' : '') + num(delta))}
+      ${metric('総合自己ベストとの差', delta === null ? '—' : (delta > 0 ? '+' : '') + num(delta))}
     </div>
     <div class="metrics">
       ${metric('ミス数', String(s.m))}${metric('最短 / 正打鍵 / 総打鍵', s.n + ' / ' + s.k + ' / ' + (s.k + s.m))}
@@ -353,11 +467,7 @@ function resultScreen() {
     <section class="panel"><h2>理論スコア　<span class="numeric">${num(s.theoretical)}</span></h2>
       <p class="hint">${s.status === 'complete' ? context : '完走したプレーで算出します。'}</p></section>
     <div id="replay-detail"></div>
-    <div class="grid2" id="result-grams"></div>
-    <div class="controls"><button class="primary" id="again" ${pendingSave ? 'disabled' : ''}>もう一度 <kbd>Space</kbd></button>
-      <button id="see-history" ${pendingSave ? 'disabled' : ''}>履歴へ</button>
-      ${!pendingSave && !resultSaved ? '<button id="retry-save">保存を再試行</button><button id="rescue">このプレーを JSON で保存</button>' : ''}
-    </div>`
+    <div class="grid2" id="result-grams"></div>` + resultControls()
   if (!pendingSave) {
     const report = replay(shown, settings.timing)
     const view = renderReplay(el('replay-detail'), shown, report, settings)
@@ -381,13 +491,38 @@ function resultScreen() {
       <p class="hint">打鍵間にミスを含んだ区間</p>${table(['文字列', '出現', 'ミスあり', 'ミス率'],
       errors.map(g => [esc(g.gram), g.count, g.misses, percent(g.missRate)]))}</section>`
   }
-  el('again').onclick = () => begin()
-  el('see-history').onclick = () => enter('history')
+  bindResultControls(shown)
+}
+function resultControls() {
+  const disabled = pendingSave ? 'disabled' : ''
+  return `<div class="controls"><button class="primary" id="again" ${disabled}>もう一度 <kbd>Space</kbd></button>
+    <button id="see-history" ${disabled}>履歴へ</button>
+    ${play?.session.practice ? '<button id="practice-change" ' + disabled + '>練習条件を変更</button>' : ''}
+    ${!pendingSave && !resultSaved ? '<button id="retry-save">保存を再試行</button><button id="rescue">このプレーを JSON で保存</button>' : ''}
+    </div>`
+}
+function bindResultControls(shown: Play) {
+  const plan = shown.session.practice
+  el('again').onclick = () => repeatPlay(shown)
+  el('see-history').onclick = () => { analysisMode = shown.session.mode; enter('history') }
+  const change = el('practice-change')
+  if (change && plan) change.onclick = () => {
+    practiceDraft = plan
+    if (shown.session.questions) rememberQuestions(shown.session.questions)
+    enter('practice')
+  }
   const retry = el('retry-save')
   if (retry) {
     retry.onclick = () => void saveResult()
-    el('rescue').onclick = () => download('typing-lab-recovery.json', JSON.stringify({ format: 'typing-lab', version: 1, plays: [play] }), 'application/json')
+    el('rescue').onclick = () => download('typing-lab-recovery.json',
+      JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION, plays: [shown] }), 'application/json')
   }
+}
+function repeatPlay(shown: Play) {
+  const plan = shown.session.practice
+  const filter = shown.session.questions ?? questions
+  if (plan) startPractice(plan, filter)
+  else begin(null, undefined, filter)
 }
 
 function bounds() {
@@ -397,10 +532,15 @@ function bounds() {
   return [from, to] as const
 }
 function dateControls() {
-  return `<div class="controls"><label>開始日<input id="date-from" type="date" value="${esc(dateFrom)}"></label>
+  return `<div class="controls"><label>記録の種類<select id="analysis-mode">${options([['normal', '通常'], ['practice', '練習']], analysisMode)}</select></label>
+    <label>開始日<input id="date-from" type="date" value="${esc(dateFrom)}"></label>
     <label>終了日<input id="date-to" type="date" value="${esc(dateTo)}"></label><button id="apply-date">適用</button><button id="clear-date">全期間</button></div>`
 }
 function dates(refresh: () => void) {
+  el<HTMLSelectElement>('analysis-mode').onchange = event => {
+    analysisMode = (event.currentTarget as HTMLSelectElement).value as PlayMode
+    refresh()
+  }
   el('apply-date').onclick = () => {
     const start = el<HTMLInputElement>('date-from').value
     const end = el<HTMLInputElement>('date-to').value
@@ -414,18 +554,63 @@ function dates(refresh: () => void) {
 const fullDate = (date: number) => new Date(date).toLocaleString('ja-JP')
 function historyScreen() {
   const token = generation
-  screen.innerHTML = head('プレー履歴', '期間を選んで、指標の推移と分布を確認できます。') +
-    '<section class="panel">' + dateControls() + '<div id="data"></div></section>'
+  const normal = analysisMode === 'normal'
+  screen.innerHTML = head('プレー履歴', '期間と出題条件を選んで成績を比較できます。条件の違いはスコアに影響します。') +
+    '<section class="panel">' + dateControls() + `<div class="controls">
+      <label>出題モード<select id="history-question-mode">${options([['all', 'すべて'],
+        ...questionModes.map(mode => [mode, modeLabels[mode] + 'のみ'] as [string, string]),
+        ['mixed', '複数モード'], ['legacy', '旧記録']], historyQuestionMode)}</select></label>
+      <label>文字数条件<select id="history-length">${options([['all', 'すべて'], ['unlimited', '制限なし'],
+        ['limited', '制限あり'], ['exact', '最小・最大と完全一致']], historyLength)}</select></label>
+      ${historyLength === 'exact' ? '<label>最小文字数<input type="number" min="1" max="240" id="history-min" value="' +
+        historyMin + '"></label><label>最大文字数<input type="number" min="1" max="240" id="history-max" value="' +
+        historyMax + '"></label><button id="history-apply-length">文字数条件を適用</button>' : ''}
+    </div>${normal ? '<div id="filtered-best"></div>' : ''}<div id="data"></div></section>`
   dates(() => enter('history'))
+  el<HTMLSelectElement>('history-question-mode').onchange = event => {
+    historyQuestionMode = (event.currentTarget as HTMLSelectElement).value
+    enter('history')
+  }
+  el<HTMLSelectElement>('history-length').onchange = event => {
+    historyLength = (event.currentTarget as HTMLSelectElement).value
+    enter('history')
+  }
+  const lengthButton = el('history-apply-length')
+  if (lengthButton) lengthButton.onclick = () => {
+    const min = el<HTMLInputElement>('history-min').valueAsNumber
+    const max = el<HTMLInputElement>('history-max').valueAsNumber
+    const warning = questionWarning({ modes: [...questionModes], length: { min, max } })
+    if (warning) { notify(warning); return }
+    historyMin = min
+    historyMax = max
+    enter('history')
+  }
   const data = el('data')
   data.innerHTML = empty('履歴を読み込み中…')
   void (async () => {
     try {
-      const sessions = await sessionsIn(...bounds())
+      const sessions = (await sessionsIn(...bounds(), analysisMode)).filter(s => {
+        const rules = s.questions
+        if (historyQuestionMode === 'mixed' && (rules?.modes.length ?? 0) < 2) return false
+        if (historyQuestionMode === 'legacy' && rules) return false
+        if (questionModes.includes(historyQuestionMode as QuestionMode) &&
+            (rules?.modes.length !== 1 || rules.modes[0] !== historyQuestionMode)) return false
+        if (historyLength === 'unlimited') return rules?.length === null
+        if (historyLength === 'limited') return Boolean(rules?.length)
+        if (historyLength === 'exact') return rules?.length?.min === historyMin && rules.length.max === historyMax
+        return true
+      })
       if (token !== generation) return
+      if (normal) {
+        let record: number | null = null
+        for (const s of sessions) if (s.status === 'complete' && s.scoreVersion === SCORE_VERSION && s.score !== null)
+          record = Math.max(record ?? s.score, s.score)
+        el('filtered-best').innerHTML = '<div class="metrics">' + metric('絞り込み内の自己ベスト', num(record)) + '</div>'
+      }
       if (!sessions.length) { data.innerHTML = empty('まだ対象期間にプレー記録がありません。'); return }
       const byId = new Map(sessions.map(s => [s.id, s]))
-      data.innerHTML = `<div class="controls"><label>指標<select id="series">${options(Object.entries(series).map(([key, v]) => [key, v[0]]), 'score')}</select></label>
+      data.innerHTML = `<div class="controls"><label>指標<select id="series">${options(Object.entries(series)
+        .filter(([key]) => normal || !['score', 'anwpm', 'theoretical'].includes(key)).map(([k, v]) => [k, v[0]]), normal ? 'score' : 'wpm')}</select></label>
         <label><input id="include-aborted" type="checkbox"> 中断を含む</label><button id="csv-history">履歴 CSV</button></div>
         <div id="stats" class="metrics"></div><canvas id="chart" class="chart" role="img" aria-label="プレー指標の時系列グラフ"></canvas>
         <div class="stripe"><button id="history-back">前へ</button><span id="history-count" class="hint"></span><button id="history-next">次へ</button></div><div id="history-table"></div>`
@@ -445,8 +630,9 @@ function historyScreen() {
         canvas.hidden = !stat.count
         if (stat.count) redraw()
         const reversed = [...filtered].reverse()
-        el('history-table').innerHTML = table(['日時', '状態', 'Score', series[key][0], '詳細'], reversed.slice(cursor, cursor + 25).map(s =>
-          [esc(fullDate(s.date)), s.status === 'complete' ? '完走' : '中断', num(s.score), num(s[key] === null ? null : s[key]! * factor),
+        el('history-table').innerHTML = table(['日時', '出題条件', '状態', ...(normal ? ['Score'] : ['練習対象']), series[key][0], '詳細'], reversed.slice(cursor, cursor + 25).map(s =>
+          [esc(fullDate(s.date)), esc(describeQuestions(s.questions)), s.status === 'complete' ? '完走' : '中断', normal ? num(s.score) : esc(s.practice?.targets.map(targetLabel).join(' / ')),
+            num(s[key] === null ? null : s[key]! * factor),
             '<button data-play="' + esc(s.id) + '">表示</button>']))
         el('history-count').textContent = reversed.length ? (cursor + 1) + '–' + Math.min(cursor + 25, reversed.length) + ' / ' + reversed.length : '0 件'
         el<HTMLButtonElement>('history-back').disabled = cursor === 0
@@ -457,9 +643,12 @@ function historyScreen() {
       el('history-back').onclick = () => { cursor -= 25; render() }
       el('history-next').onclick = () => { cursor += 25; render() }
       el('csv-history').onclick = () => download('sessions.csv', csv(get().map(s => ({
-        id: s.id, date: new Date(s.date).toISOString(), status: s.status, elapsed_ms: s.elapsed, n: s.n, k: s.k, m: s.m,
-        score: s.score, nwpm: s.nwpm, wpm: s.wpm, accuracy: s.accuracy, nAccuracy: s.nAccuracy,
-        rkpm: s.rkpm, nrkpm: s.nrkpm, initial_ms: s.initial, first_correct_ms: s.firstCorrect, theoretical: s.theoretical
+        id: s.id, date: new Date(s.date).toISOString(), mode: s.mode, status: s.status, elapsed_ms: s.elapsed, n: s.n, k: s.k, m: s.m,
+        question_modes: s.questions?.modes.join('/'), length_min: s.questions?.length?.min, length_max: s.questions?.length?.max,
+        ...(normal ? { score: s.score, anwpm: s.anwpm, theoretical: s.theoretical, score_version: s.scoreVersion } :
+          { targets: s.practice?.targets.join(' / '), style: s.practice?.style }),
+        nwpm: s.nwpm, wpm: s.wpm, accuracy: s.accuracy, nAccuracy: s.nAccuracy,
+        rkpm: s.rkpm, nrkpm: s.nrkpm, initial_ms: s.initial, first_correct_ms: s.firstCorrect
       }))))
       el('history-table').onclick = async e => {
         const button = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-play]')
@@ -499,8 +688,9 @@ function analysisScreen(kind: AnalysisPage) {
   void (async () => {
     try {
       const [from, to] = bounds()
-      const key = [from, to, filter].join('/')
-      const data = cache?.key === key ? cache.data : await runJob<Analysis>({ type: 'analysis', from, to, filter }, true)
+      const mode = analysisMode
+      const key = [from, to, filter, mode].join('/')
+      const data = cache?.key === key ? cache.data : await runJob<Analysis>({ type: 'analysis', from, to, filter, mode }, true)
       if (token !== generation) return
       cache = { key, data }
       if (kind === 'keys') renderKeys(container, data)
@@ -521,9 +711,9 @@ function renderKeys(container: HTMLElement, data: Analysis) {
     <div class="controls"><label>色分け<select id="key-field">${options(fields, 'count')}</select></label><button id="csv-keys">キー CSV</button></div>
     <p class="hint">論理キーの配列を表示。ミスはその位置で打つ予定だったキーに集計します。</p>
     <div id="keyboard"></div>
-    ${table(['キー', '正打鍵', 'ミス', 'ミス率', '押下 ms', '流入 ms', '流出 ms', 'ロール率', 'ロール計測数'],
+    ${table(['キー', '正打鍵', 'ミス', 'ミス率', '押下 ms', '流入 ms', '流出 ms', 'ロール率', 'ロール計測数', '練習'],
       [...data.keys].sort((a, b) => a.key.localeCompare(b.key)).map(r => [esc(labelKey(r.key)),
-        r.count, r.misses, percent(r.missRate), num(r.hold), num(r.incoming), num(r.outgoing), percent(r.roll), r.observed]))}
+        r.count, r.misses, percent(r.missRate), num(r.hold), num(r.incoming), num(r.outgoing), percent(r.roll), r.observed, practiceButton(r.key)]))}
     <div class="stripe"></div><h2>打鍵間隔ヒートマップ</h2>
     <div class="controls"><label>表示指標<select id="pair-field">${options(pairFields, 'avg')}</select></label><button id="csv-pairs">打鍵間隔 CSV</button></div>
     <p class="hint">行は直前、列は次のキーです。— は未計測です。</p><div id="matrix"></div>`
@@ -575,9 +765,9 @@ function renderGrams(container: HTMLElement, data: Analysis) {
     render()
   }
   const render = () => {
-    el('gram-table').innerHTML = table(columns.map(([, label]) => label), rows.slice(cursor, cursor + 45).map(g =>
-      columns.map(([field]) => field === 'gram' ? esc(g.gram.replaceAll(' ', '␣')) : field === 'missRate' ? percent(g.missRate) :
-        field === 'length' || field === 'count' ? g[field] : num(g[field] as number | null))))
+    el('gram-table').innerHTML = table([...columns.map(([, label]) => label), '練習'], rows.slice(cursor, cursor + 45).map(g =>
+      [...columns.map(([field]) => field === 'gram' ? esc(targetLabel(g.gram)) : field === 'missRate' ? percent(g.missRate) :
+        field === 'length' || field === 'count' ? g[field] : num(g[field] as number | null)), practiceButton(g.gram)]))
     el('gram-page').textContent = rows.length ? (cursor + 1) + '–' + Math.min(cursor + 45, rows.length) + ' / ' + rows.length : '0 件'
     el<HTMLButtonElement>('gram-back').disabled = !cursor
     el<HTMLButtonElement>('gram-next').disabled = cursor + 45 >= rows.length
@@ -635,8 +825,8 @@ function renderWords(container: HTMLElement, data: Analysis) {
     if (!btn) return
     const word = rows[Number(btn.dataset.word)]
     el('word-detail').innerHTML = '<h3>' + esc(word.text) + ' <span class="muted"> ' + esc(word.reading) + '</span></h3>' +
-      table(['位置（1始まり）', '並び', '回数', '平均 ms', '中央値 ms', 'P90 ms', '最速 ms'], word.intervals.map(r => [
-        r.position + ' → ' + (r.position + 1), esc(r.pair), r.count, num(r.avg), num(r.median), num(r.p90), num(r.min)
+      table(['位置（1始まり）', '並び', '回数', '平均 ms', '中央値 ms', 'P90 ms', '最速 ms', '練習'], word.intervals.map(r => [
+        r.position + ' → ' + (r.position + 1), esc(r.pair), r.count, num(r.avg), num(r.median), num(r.p90), num(r.min), practiceButton(r.pair)
       ]))
     el('word-detail').scrollIntoView({ block: 'nearest' })
   }
@@ -648,7 +838,9 @@ function renderWords(container: HTMLElement, data: Analysis) {
 
 async function applySettings(next: Settings) {
 
-  const updated = prepareDeck(rawDeck, next.preferences)
+  const same = Object.keys(next.preferences).length === Object.keys(settings.preferences).length &&
+    Object.entries(next.preferences).every(([key, value]) => settings.preferences[key] === value)
+  const updated = same ? deck : prepareDecks(rawDecks, next.preferences)
   await savePref('settings', next)
   settings = next
   deck = updated
@@ -659,14 +851,24 @@ function settingsScreen() {
   const timing = settings.timing ?? timingDefaults
   const thresholds = ['fast', 'slow', 'slower', 'stall'] as const
   const priority = ['し', 'ち', 'つ', 'ふ', 'しゃ', 'ちゃ', 'ん', 'っ']
+  const soundOptions = (id: 'correct' | 'miss', title: string) => {
+    const current = id === 'correct' ? settings.correctSound : settings.missSound
+    const value = Math.round(current.volume * 100)
+    return `<div class="controls"><label><input type="checkbox" id="${id}-sound" ${current.enabled ? 'checked' : ''}> ${title}</label>
+      <label>音量<input type="range" id="${id}-volume" min="0" max="100" value="${value}">
+      <output for="${id}-volume" id="${id}-volume-value">${value}%</output></label>
+      <button type="button" id="${id}-preview">${title}を試聴</button></div>`
+  }
   const romanOptions = (keys: string[]) => keys.map(k => `<label>${esc(k)}<select data-roman="${esc(k)}">
     ${options([['', '自動'], ...preferenceOptions[k].map(v => [v, v] as [string, string])], settings.preferences[k] ?? '')}</select></label>`).join('')
   screen.innerHTML = head('設定') + `
     <div class="grid2">
       <section class="panel"><h2>プレーと表示</h2>
         <div class="controls"><label>テーマ<select id="theme">${options([['light', 'ライト'], ['dark', 'ダーク'], ['system', '端末に合わせる']], settings.theme)}</select></label>
-          <label><input type="checkbox" id="sound" ${settings.sound ? 'checked' : ''}> 入力音</label>
+          <label>開始前のカウントダウン<select id="countdown">${options(Array.from({ length: 6 }, (_, i) =>
+            [String(i), i === 0 ? '0秒（すぐ開始）' : i + '秒']), String(settings.countdown))}</select></label>
           <label><input type="checkbox" id="live-setting" ${settings.live !== false ? 'checked' : ''}> プレー中の暫定成績を表示</label></div>
+        <h3>打鍵音</h3>${soundOptions('correct', '正打鍵音')}${soundOptions('miss', 'ミス音')}
         <h3>優先表示するローマ字</h3><div class="preference-grid">${romanOptions(priority)}</div>
         <details class="settings-row"><summary>その他の表記</summary>
           <div class="preference-grid">${romanOptions(Object.keys(preferenceOptions).filter(k => !priority.includes(k)))}</div></details>
@@ -683,8 +885,10 @@ function settingsScreen() {
       </section>
       <div>
         <section class="panel"><h2>出題データ</h2>
-          <p class="hint">現在の問題集　${esc(deck[0]?.word.version)} · ${deck.length} 問</p>
-          <div class="stripe"><button id="load-deck">問題集を交換</button><button id="append-deck">問題を追加</button><button id="sample">仮問題集に戻す</button>
+          <label>編集する出題モード<select id="deck-mode">${options(Object.entries(modeLabels), settingsDeckMode)}</select></label>
+          <p class="hint">現在の問題集　${questionModes.map(mode =>
+            modeLabels[mode] + ' ' + deck.filter(p => p.word.questionMode === mode).length + ' 問').join(' / ')}</p>
+          <div class="stripe"><button id="load-deck">問題集を交換</button><button id="append-deck">問題を追加</button><button id="sample">初期問題集に戻す</button>
             <button id="deck-out">現在の問題集 JSON</button></div>
           <input id="deck-file" type="file" accept=".json,application/json" hidden>
           <p class="hint">差し替え用 JSON には version と、各問題の text・reading が必要です。</p>
@@ -693,7 +897,8 @@ function settingsScreen() {
           <div class="stripe"><button id="backup">全生データ JSON</button><button id="restore">バックアップから復元</button>
             <button class="danger" id="delete">全プレー記録を削除</button></div>
           <input id="restore-file" type="file" accept=".json,application/json" hidden>
-          <p class="hint">既存のプレーIDはスキップします。各分析画面から集計 CSV を出力できます。</p>
+          <p class="hint">v0.3 は新しい保存領域を使います。旧版の記録は旧版に残り、v0.3 の履歴には表示されません。
+            v0.3 のバックアップ（形式 v2）を復元できます。</p>
         </section>
       </div>
     </div>`
@@ -712,11 +917,22 @@ function settingsScreen() {
     for (const band of timingBands) el<HTMLInputElement>('color-' + band).value = timingDefaults.colors[band]
     for (const band of thresholds) el<HTMLInputElement>('threshold-' + band).value = String(timingDefaults[band])
   }
+  const volume = (id: 'correct' | 'miss') => el<HTMLInputElement>(id + '-volume').valueAsNumber / 100
+  for (const id of ['correct', 'miss'] as const) {
+    const control = el<HTMLInputElement>(id + '-volume')
+    control.oninput = () => { el(id + '-volume-value').textContent = control.value + '%' }
+    el(id + '-preview').onclick = () => {
+      const value = volume(id)
+      void enableAudio().then(() => tone(id === 'miss', value))
+    }
+  }
   el('settings-save').onclick = async () => {
     const selected = [...screen.querySelectorAll<HTMLSelectElement>('[data-roman]')]
     const next: Settings = {
       theme: el<HTMLSelectElement>('theme').value as Settings['theme'],
-      sound: el<HTMLInputElement>('sound').checked,
+      correctSound: { enabled: el<HTMLInputElement>('correct-sound').checked, volume: volume('correct') },
+      missSound: { enabled: el<HTMLInputElement>('miss-sound').checked, volume: volume('miss') },
+      countdown: Number(el<HTMLSelectElement>('countdown').value),
       live: el<HTMLInputElement>('live-setting').checked,
       timing: {
         ...Object.fromEntries(thresholds.map(band => [band, el<HTMLInputElement>('threshold-' + band).valueAsNumber])),
@@ -731,37 +947,43 @@ function settingsScreen() {
     void busy(async () => { await applySettings(next); return '設定を保存しました。' })
   }
   let append = false
+  el<HTMLSelectElement>('deck-mode').onchange = event => {
+    settingsDeckMode = (event.currentTarget as HTMLSelectElement).value as QuestionMode
+  }
   const selectDeck = (add: boolean) => {
     append = add
     el<HTMLInputElement>('deck-file').click()
   }
   el('load-deck').onclick = () => selectDeck(false)
   el('append-deck').onclick = () => selectDeck(true)
-  const changeDeck = async (raw: unknown) => {
-    const updated = prepareDeck(raw, settings.preferences)
-    await savePref('deck', raw)
-    rawDeck = raw
+  const changeDeck = async (mode: QuestionMode, raw: unknown) => {
+    const sources = { ...rawDecks, [mode]: raw }
+    const updated = prepareDecks(sources, settings.preferences)
+    await savePref('question-decks', sources)
+    rawDecks = sources
     deck = updated
-    return updated.reduce((sum, x) => sum + x.word.min, 0) < TARGET ?
+    return filterDeck(updated, questions).reduce((sum, x) => sum + x.word.min, 0) < TARGET ?
       '問題集を保存しました。開始には最短打鍵数が合計300以上必要です。' : '問題集を更新しました。'
   }
   el<HTMLInputElement>('deck-file').onchange = e => {
     const file = (e.currentTarget as HTMLInputElement).files?.[0]
     if (file) void busy(async () => {
+      const mode = settingsDeckMode
       const incoming: unknown = JSON.parse(await file.text())
-      if (!append) return changeDeck(incoming)
-      const added = prepareDeck(incoming, settings.preferences)
-      const words = new Map(deck.map(p => [p.word.text, { text: p.word.text, reading: p.word.reading }]))
+      if (!append) return changeDeck(mode, incoming)
+      const added = prepareDeck(incoming, settings.preferences, mode)
+      const current = deck.filter(p => p.word.questionMode === mode)
+      const words = new Map(current.map(p => [p.word.text, { text: p.word.text, reading: p.word.reading }]))
       for (const { word } of added) {
         if (!words.has(word.text)) words.set(word.text, { text: word.text, reading: word.reading })
       }
-      const count = words.size - deck.length
-      await changeDeck({ version: deck[0].word.version, words: [...words.values()] })
+      const count = words.size - current.length
+      await changeDeck(mode, { version: current[0].word.version, words: [...words.values()] })
       return `問題を ${count} 件追加しました。重複は既存の問題を使います。`
     })
   }
-  el('sample').onclick = () => { void busy(() => changeDeck(sampleDeck)) }
-  el('deck-out').onclick = () => download('typing-lab-words.json', JSON.stringify(rawDeck, null, 2), 'application/json')
+  el('sample').onclick = () => { void busy(() => changeDeck(settingsDeckMode, defaultDecks[settingsDeckMode])) }
+  el('deck-out').onclick = () => download(settingsDeckMode + '.json', JSON.stringify(rawDecks[settingsDeckMode], null, 2), 'application/json')
   el('backup').onclick = () => { void busy(async () => {
     download('typing-lab-backup.json', await runJob<Blob>({ type: 'export' }))
     return 'バックアップを出力しました。'
@@ -791,17 +1013,23 @@ enter('home')
 void (async () => {
   try {
     await openDB()
-    const saved = await Promise.all([settingsFromDB(), pref<unknown>('deck', sampleDeck), personalBest()])
+    const saved = await Promise.all([settingsFromDB(), pref('question-decks', defaultDecks), personalBest(),
+      pref<unknown>('question-filter', defaultQuestions)])
     settings = { ...defaults, ...saved[0], timing: validTiming(saved[0].timing) ? saved[0].timing : timingDefaults }
     try {
-      deck = prepareDeck(saved[1], settings.preferences)
-      rawDeck = saved[1]
-    } catch { deck = prepareDeck(sampleDeck, settings.preferences) }
+      rawDecks = { ...defaultDecks, ...saved[1] }
+      deck = prepareDecks(rawDecks, settings.preferences)
+    } catch (error) {
+      rawDecks = defaultDecks
+      deck = prepareDecks(defaultDecks, settings.preferences)
+      notify('保存した問題集を開けなかったため、初期問題集を読み込みました。' + message(error))
+    }
+    if (validQuestions(saved[3])) questions = saved[3]
     best = saved[2]
     theme()
     ready = true
   } catch (error) {
     notify('IndexedDB を使用できません。通常の Edge または Chrome で開いてください。 ' + message(error))
   }
-  if (page === 'home' || page === 'settings') enter(page)
+  if (page === 'home' || page === 'settings' || page === 'practice') enter(page)
 })()

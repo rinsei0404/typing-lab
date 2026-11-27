@@ -1,8 +1,4 @@
-"""v0.2 result UI, real v0.1 upgrade (if supplied), and static-host smoke test.
-
-Optional: set LEGACY_APP and LEGACY_BACKUP to the previous build and a v1 JSON
-backup. The script uses a fresh context and copies the old HTML before upgrading.
-"""
+"""Result UI, separate practice and normal records, and static-host smoke test."""
 import functools
 import json
 import os
@@ -14,7 +10,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import APP, complete_fast, export_backup, go, start
+from browser import APP, ROOT, complete_fast, export_backup, go, select_question_modes, start
 
 
 class StaticHandler(SimpleHTTPRequestHandler):
@@ -139,6 +135,188 @@ def apply_settings(page):
     expect(page.locator(".pagehead")).to_contain_text("途中終了 · 保存済み")
 
 
+def check_practice(page, folder):
+    def fastest():
+        return page.evaluate("""() => new Promise((resolve, reject) => {
+          const open = indexedDB.open('typing-lab-v03', 3);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const rows = db.transaction('fastest').objectStore('fastest').getAll();
+            rows.onsuccess = () => { db.close(); resolve(rows.result); };
+            rows.onerror = () => reject(rows.error);
+          };
+        })""")
+
+    go(page, "settings")
+    expect(page.locator("#correct-sound")).not_to_be_checked()
+    expect(page.locator("#miss-sound")).to_be_checked()
+    expect(page.locator("#countdown")).to_have_value("3")
+    page.locator("#countdown").select_option("0")
+    page.locator("#correct-volume").fill("61")
+    page.locator("#miss-volume").fill("20")
+    page.locator("#correct-preview").click()
+    page.locator("#miss-preview").click()
+    page.locator("#correct-sound").check()
+    page.locator("#miss-sound").uncheck()
+    page.locator("#settings-save").click()
+    expect(page.locator("#notice")).to_contain_text("設定を保存しました")
+    page.reload()
+    expect(page.locator("#begin")).to_be_enabled()
+    go(page, "settings")
+    expect(page.locator("#countdown")).to_have_value("0")
+    expect(page.locator("#correct-sound")).to_be_checked()
+    expect(page.locator("#miss-sound")).not_to_be_checked()
+    expect(page.locator("#correct-volume")).to_have_value("61")
+    expect(page.locator("#miss-volume")).to_have_value("20")
+    go(page, "home")
+    page.keyboard.down("Space")
+    expect(page.locator("#japanese")).to_be_visible(timeout=1000)
+    expect(page.locator("#counter")).to_be_hidden()
+    page.keyboard.down("Space")
+    page.keyboard.up("Space")
+    complete_fast(page)
+    go(page, "settings")
+    baseline = export_backup(page, folder / "normal-before-practice.json")
+    fastest_before = fastest()
+    assert fastest_before
+    normal = baseline["plays"][-1]
+    assert normal["session"]["scoreVersion"] == "2"
+    assert normal["session"]["anwpm"] is not None
+    assert all(event["code"] != "Space" for event in normal["events"])
+    assert normal["session"]["m"] == 0
+
+    page.locator("#deck-mode").select_option("simple")
+    page.locator("#deck-file").set_input_files({
+        "name": "practice-deck.json", "mimeType": "application/json",
+        "buffer": br'{"version":"practice","words":[{"text":"shi","reading":"\u3057"}]}',
+    })
+    expect(page.locator("#notice")).to_contain_text("問題集を保存しました")
+    go(page, "practice")
+    page.locator("#practice-targets").fill("shi")
+    page.locator("#practice-count").fill("1")
+    page.locator("#practice-density").fill("100")
+    expect(page.locator("#practice-availability")).to_contain_text("100.00%")
+    page.locator("#practice-start").click()
+    expect(page.locator("#prompt")).to_be_visible(timeout=1000)
+    expect(page.locator("#roman")).to_have_text("shi")
+    expect(page.locator("#live-score")).to_have_count(0)
+    page.keyboard.press("s")
+    page.keyboard.press("i")
+    expect(page.locator(".pagehead")).to_contain_text("完走 · 保存済み")
+    expect(page.locator("#practice-details tbody tr").first).to_contain_text("shi")
+    counts = page.locator("#practice-details tbody tr").first.locator("td").all_text_contents()
+    assert counts[:4] == ["shi", "1", "1", "0"], counts
+    expect(page.locator("#practice-details")).to_contain_text("通常プレーへの転移")
+    expect(page.locator("#practice-details")).to_contain_text("練習の前半と後半")
+    expect(page.locator("#practice-details")).to_contain_text("標本不足")
+    page.locator("#see-history").click()
+    expect(page.locator("#analysis-mode")).to_have_value("practice")
+    expect(page.locator("#history-count")).to_have_text("1–1 / 1")
+    expect(page.locator("#series option[value=score]")).to_have_count(0)
+    page.locator("#analysis-mode").select_option("normal")
+    normals = sum(p["session"]["status"] == "complete" for p in baseline["plays"])
+    expect(page.locator("#history-count")).to_have_text(f"1–{normals} / {normals}")
+
+    go(page, "settings")
+    exported = export_backup(page, folder / "practice-backup.json")
+    assert [p for p in exported["plays"] if p["session"]["mode"] == "normal"] == baseline["plays"]
+    practiced = next(p for p in exported["plays"] if p["session"]["mode"] == "practice")
+    assert all(practiced["session"][key] is None for key in ("score", "anwpm", "priorBest", "theoretical"))
+    assert practiced["results"][0]["offeredPath"] == "shi" and practiced["results"][0]["path"] == "si"
+    assert practiced["session"]["questions"] == {"modes": ["simple"], "length": None}
+    assert len(practiced["events"]) == 4
+    assert fastest() == fastest_before
+    page.locator("#sample").click()
+    expect(page.locator("#notice")).to_contain_text("問題集を更新しました")
+    go(page, "keys")
+    page.locator('[data-practice="a"]').click()
+    expect(page.locator("#prompt")).to_be_visible(timeout=1000)
+    expect(page.locator("#live-score")).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(page.locator(".pagehead")).to_contain_text("途中終了 · 保存済み")
+    go(page, "home")
+    page.locator("#begin").click()
+    expect(page.locator("#prompt")).to_be_visible(timeout=1000)
+    complete_fast(page)
+    go(page, "history")
+    page.locator("#analysis-mode").select_option("practice")
+    page.locator("[data-play]").first.click()
+    expect(page.locator("#practice-details")).to_contain_text("練習後 1 回")
+    print("PASS countdown zero, startup Space excluded, audio settings, practice routes, mode separation, transfer refresh")
+
+
+def check_question_modes(browser, local, folder):
+    context = browser.new_context(offline=True, accept_downloads=True)
+    page = context.new_page()
+    page.goto(local.as_uri())
+    expect(page.locator("#begin")).to_be_enabled()
+    expect(page.locator("#question-count")).to_contain_text("400 問")
+    go(page, "settings")
+    page.locator("#countdown").select_option("0")
+    page.locator("#settings-save").click()
+    expect(page.locator("#notice")).to_contain_text("設定を保存しました")
+
+    def play():
+        page.locator("#begin").click()
+        expect(page.locator("#prompt")).to_be_visible()
+        complete_fast(page)
+
+    modes = ("words", "simple", "short", "long")
+    for mode in modes:
+        go(page, "home")
+        select_question_modes(page, mode)
+        expect(page.locator("#question-count")).to_contain_text("100 問")
+        play()
+    go(page, "home")
+    select_question_modes(page, "words", "simple")
+    expect(page.locator("#question-count")).to_contain_text("200 問")
+    play()
+    go(page, "home")
+    page.locator("#question-length").check()
+    select_question_modes(page, "long")
+    expect(page.locator("#question-count")).to_contain_text("該当 0 問")
+    expect(page.locator("#question-warning")).to_be_visible()
+    expect(page.locator("#begin")).to_be_disabled()
+    page.keyboard.press("Space")
+    expect(page.locator("#begin")).to_be_disabled()
+    go(page, "practice")
+    page.locator("#practice-targets").fill("a")
+    expect(page.locator("#question-count")).to_contain_text("該当 0 問")
+    expect(page.locator("#practice-shortage")).to_be_visible()
+    expect(page.locator("#practice-start")).to_be_disabled()
+    select_question_modes(page, "simple")
+    count = sum(10 <= len(w["text"]) <= 20 for w in
+                json.loads((ROOT / "data" / "simple.json").read_text(encoding="utf-8"))["words"])
+    expect(page.locator("#question-count")).to_contain_text(f"該当 {count} 問")
+    go(page, "home")
+    expect(page.locator("#question-count")).to_contain_text(f"該当 {count} 問")
+    play()
+
+    go(page, "history")
+    expect(page.locator("#history-count")).to_have_text("1–6 / 6")
+    page.locator("#history-question-mode").select_option("mixed")
+    expect(page.locator("#history-count")).to_have_text("1–1 / 1")
+    page.locator("#history-question-mode").select_option("simple")
+    expect(page.locator("#history-count")).to_have_text("1–2 / 2")
+    page.locator("#history-length").select_option("exact")
+    expect(page.locator("#history-count")).to_have_text("1–1 / 1")
+    expect(page.locator("#history-table")).to_contain_text("単文 / 10〜20文字")
+    expect(page.locator("#filtered-best b")).not_to_have_text("—")
+    go(page, "settings")
+    data = export_backup(page, folder / "question-modes.json")
+    assert [p["session"]["questions"]["modes"] for p in data["plays"]] == [
+        *[[mode] for mode in modes], ["words", "simple"], ["simple"]]
+    assert data["plays"][-1]["session"]["questions"]["length"] == {"min": 10, "max": 20}
+    for play_data in data["plays"]:
+        condition = play_data["session"]["questions"]
+        assert all(word["questionMode"] in condition["modes"] for word in play_data["words"])
+        if condition["length"] is not None:
+            assert all(10 <= len(word["text"]) <= 20 for word in play_data["words"])
+    context.close()
+    print("PASS four decks, mixed selection, displayed length, shortage, score history and condition snapshots")
+
+
 def main():
     assert APP.is_file(), "Run npm run build first."
     with sync_playwright() as pw, tempfile.TemporaryDirectory() as tmp:
@@ -151,56 +329,30 @@ def main():
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         local = folder / "index.html"
-        old_app = os.getenv("LEGACY_APP")
-        old_backup = os.getenv("LEGACY_BACKUP")
-        archive = Path(old_backup) if old_backup else None
-
-        shutil.copyfile(old_app or APP, local)
+        shutil.copyfile(APP, local)
         page.goto(local.as_uri())
         expect(page.locator("#begin")).to_be_enabled()
-        if archive is not None:
-            source = json.loads(archive.read_text(encoding="utf-8"))
-            restore(page, archive, len(source["plays"]))
-            if old_app:
-                assert export_backup(page, folder / "before-upgrade.json") == source
-                shutil.copyfile(APP, local)
-                page.reload()
-                expect(page.locator("#begin")).to_be_enabled()
-                go(page, "settings")
-                before = export_backup(page, folder / "after-upgrade.json")
-                assert before == source
-                print(f"PASS same-origin v0.1 → v0.2: preserved {len(source['plays'])} plays and "
-                      f"{sum(len(p['events']) for p in source['plays'])} key events exactly")
-            go(page, "history")
-            page.locator("[data-play]").first.click()
-            expect(page.locator("#replay-chart")).to_be_visible()
-            expect(page.locator(".heat-char").first).to_be_visible()
-            if os.getenv("REPLAY_SCREENSHOT"):
-                page.locator("#replay-heat").screenshot(path=os.getenv("REPLAY_SCREENSHOT"))
-            go(page, "home")
-        else:
-            assert not old_app, "LEGACY_APP requires LEGACY_BACKUP."
-            # Three observations support same-bigram history in this isolated fixture.
-            for index in range(3):
-                if index == 0:
-                    start(page)
-                else:
-                    page.locator("#again").click()
-                    expect(page.locator("#japanese")).to_be_visible(timeout=4500)
-                complete_paced(page)
-            go(page, "settings")
-            source = export_backup(page, folder / "fixture.json")
-            archive = folder / "fixture.json"
-            for record in source["plays"]:
-                record["session"]["gameVersion"] = "0.1.0"
-                record["session"]["settings"].pop("live", None)
-                record["session"]["settings"].pop("timing", None)
-            archive.write_text(json.dumps(source), encoding="utf-8")
-            go(page, "home")
+        select_question_modes(page, "simple")
+        # Three observations support same-bigram history in this isolated fixture.
+        for index in range(3):
+            if index == 0:
+                start(page)
+            else:
+                page.locator("#again").click()
+                expect(page.locator("#japanese")).to_be_visible(timeout=4500)
+            complete_paced(page)
+        go(page, "home")
 
         measured = play_until_first_word(page)
         check_result(page, has_past=True)
+        if os.getenv("REPLAY_SCREENSHOT"):
+            page.locator("#replay-heat").screenshot(path=os.getenv("REPLAY_SCREENSHOT"))
         apply_settings(page)
+        check_practice(page, folder)
+        check_question_modes(browser, local, folder)
+        go(page, "settings")
+        archive = folder / "fixture.json"
+        source = export_backup(page, archive)
         assert not errors, errors
         print(f"PASS live values and switch, replay charts, sorting, interval details, thresholds; "
               f"{measured['events']} dense events in {measured['ms']:.2f} ms")
@@ -252,7 +404,7 @@ def main():
             assert not errors, errors
             server.shutdown()
         print("PASS static subpath, saved play survives reload, IndexedDB isolated by context and origin, "
-              "v0.1 JSON restore on web origin, no play-data requests")
+              "normal and practice JSON restore on web origin, no play-data requests")
         browser.close()
 
 

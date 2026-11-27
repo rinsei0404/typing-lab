@@ -11,11 +11,13 @@ export const bandTitles = { fast: '速い', normal: '通常', slow: '遅い', sl
 
 const series = {
   score: ['累積 Score', (w: ReplayWord) => w.cumulative?.score ?? null],
+  anwpm: ['累積 ANWPM', (w: ReplayWord) => w.cumulative?.anwpm ?? null],
   wpm: ['累積 WPM', (w: ReplayWord) => w.cumulative?.wpm ?? null],
   nwpm: ['累積 NWPM', (w: ReplayWord) => w.cumulative?.nwpm ?? null],
   accuracy: ['累積正確率 (%)', (w: ReplayWord) => w.cumulative?.accuracy == null ? null : 100 * w.cumulative.accuracy],
   miss: ['累積ミス数', (w: ReplayWord) => w.cumulativeMiss],
   word: ['ワード単体 Score', (w: ReplayWord) => w.perWord.score],
+  wordAnwpm: ['ワード単体 ANWPM', (w: ReplayWord) => w.perWord.anwpm],
   rkpm: ['ワード単体 RKPM', (w: ReplayWord) => w.row.rkpm],
   nrkpm: ['ワード単体 NRKPM', (w: ReplayWord) => w.row.nrkpm]
 } as const
@@ -34,8 +36,8 @@ export function renderReplay(root: HTMLElement, play: Play, report: Replay, sett
   root.innerHTML = `<section class="panel replay-panel">
     <div class="replay-heading"><div><h2>スコア推移</h2><p class="hint">ワードの完了時点で計算した成績</p></div>
       <div class="controls"><label>指標<select id="replay-series"><optgroup label="プレー累積">
-        ${options(Object.entries(series).slice(0, 5).map(([id, value]) => [id, value[0]]), 'score')}</optgroup>
-        <optgroup label="ワード単体">${options(Object.entries(series).slice(5).map(([id, value]) => [id, value[0]]), '')}</optgroup>
+        ${options(Object.entries(series).slice(0, 6).map(([id, value]) => [id, value[0]]), 'score')}</optgroup>
+        <optgroup label="ワード単体">${options(Object.entries(series).slice(6).map(([id, value]) => [id, value[0]]), '')}</optgroup>
       </select></label><label>横軸<select id="replay-axis">${options(Object.entries(axes).map(([k, v]) => [k, v[0]]), 'order')}</select></label></div></div>
     <canvas class="replay-chart" id="replay-chart" tabindex="0" role="img" aria-label="ワード完了時の成績推移。左右キーで点を選択"></canvas>
     <div id="replay-point" class="replay-point hint"></div>
@@ -188,11 +190,14 @@ export function renderReplay(root: HTMLElement, play: Play, report: Replay, sett
   }
   const columns: [string, string, (w: ReplayWord) => number | string | null, ((x: number | null) => string)?][] = [
     ['order', '出題順', w => w.row.order + 1], ['word', 'ワード', w => w.word.text], ['path', '実際の入力', w => w.row.path],
-    ['score', 'Score', w => w.perWord.score, num], ['wpm', 'WPM', w => w.perWord.wpm, num], ['nwpm', 'NWPM', w => w.perWord.nwpm, num],
+    ['score', 'Score', w => w.perWord.score, num], ['anwpm', 'ANWPM', w => w.perWord.anwpm, num],
+    ['wpm', 'WPM', w => w.perWord.wpm, num], ['nwpm', 'NWPM', w => w.perWord.nwpm, num],
+    ['effective', '有効入力 ms', w => w.effective, num],
     ['rkpm', 'RKPM', w => w.row.rkpm, num], ['nrkpm', 'NRKPM', w => w.row.nrkpm, num],
     ['first', '初打鍵 ms', w => w.first, num], ['firstCorrect', '初正打鍵 ms', w => w.firstCorrect, num],
     ['elapsed', '完了 ms', w => w.elapsed, num], ['miss', 'ミス数', w => w.row.m], ['accuracy', '正確率', w => w.perWord.accuracy, percent],
-    ['scoreTotal', '累積 Score', w => w.cumulative?.score ?? null, num], ['nwpmTotal', '累積 NWPM', w => w.cumulative?.nwpm ?? null, num],
+    ['scoreTotal', '累積 Score', w => w.cumulative?.score ?? null, num], ['anwpmTotal', '累積 ANWPM', w => w.cumulative?.anwpm ?? null, num],
+    ['nwpmTotal', '累積 NWPM', w => w.cumulative?.nwpm ?? null, num],
     ['delta', '自己ベスト差', bestFor, signed],
     ['n', '最短', w => w.row.n], ['k', '正打鍵', w => w.row.k], ['status', '状態', w => w.row.complete ? '完了' : '途中']
   ]
@@ -321,9 +326,9 @@ function replayChart(root: HTMLElement, words: ReplayWord[]) {
     ctx.fill()
     note.innerHTML = `<b>第${w.row.order + 1}問 · ${esc(w.word.text)}</b> <span>${esc(label)} <strong>${num(value(w))}</strong></span>
       <span>経過 ${seconds(w.cumulativeMs)} · 進捗 ${percent(w.progress)}</span>
-      <span>累積 Score ${num(w.cumulative?.score)} · WPM ${num(w.cumulative?.wpm)} · NWPM ${num(w.cumulative?.nwpm)}
+      <span>累積 Score ${num(w.cumulative?.score)} · ANWPM ${num(w.cumulative?.anwpm)} · WPM ${num(w.cumulative?.wpm)} · NWPM ${num(w.cumulative?.nwpm)}
       · 正確率 ${percent(w.cumulative?.accuracy)} · ミス ${w.cumulativeMiss}</span>
-      <span>単体 Score ${num(w.perWord.score)} · WPM ${num(w.perWord.wpm)} · NWPM ${num(w.perWord.nwpm)}
+      <span>単体 Score ${num(w.perWord.score)} · ANWPM ${num(w.perWord.anwpm)} · WPM ${num(w.perWord.wpm)} · NWPM ${num(w.perWord.nwpm)}
       · RKPM ${num(w.row.rkpm)} · NRKPM ${num(w.row.nrkpm)} · 正確率 ${percent(w.perWord.accuracy)} · ミス ${w.row.m}</span>`
   }
   const select = (i: number) => { if (active !== i) { active = i; draw() } }

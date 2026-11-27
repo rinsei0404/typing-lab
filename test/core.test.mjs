@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const compiled = await build({
-  stdin: { contents: ['roman', 'metrics', 'play', 'words', 'analysis', 'backup', 'db', 'types', 'replay']
+  stdin: { contents: ['roman', 'metrics', 'play', 'words', 'analysis', 'backup', 'db', 'types', 'replay', 'practice', 'practice-report']
     .map(m => "export * from './src/" + m + "'").join('\n'), resolveDir: process.cwd() },
   write: false, bundle: true, platform: 'node', format: 'esm'
 })
@@ -17,9 +17,11 @@ const bundle = join(temp, 'core.mjs')
 await writeFile(bundle, compiled.outputFiles[0].text)
 test.after(() => rm(temp, { recursive: true, force: true }))
 const {
-  compileRoman, RomanInput, score, internalRate, stats, Recorder, randomSet, prepareDeck, sampleDeck, createAnalysis,
+  compileRoman, RomanInput, score, internalRate, stats, Recorder, randomSet, prepareDeck, defaultDecks, prepareDecks,
+  defaultQuestions, filterDeck, validQuestions, createAnalysis,
   parseBackup, csv, defaults, fastestFor, better, replay, collectComparison, comparisonRequest, positionKey,
-  measured, timingBand, timingDefaults, validTiming
+  measured, timingBand, timingDefaults, validTiming, adjustedTime, createPracticeIndex, routeFor, searchPractice,
+  practiceSet, practiceReport, weaknessReport
 } = await import(pathToFileURL(bundle))
 const graph = word => compileRoman(word)
 function type(word, input, preferences) {
@@ -72,7 +74,12 @@ test('最短経路は表示優先設定から独立しランダム出題の重�
     const lengths = node => node === g.edges.length - 1 ? [0] : g.edges[node].flatMap(e => lengths(e.next).map(n => n + e.keys.length))
     assert.equal(Math.min(...lengths(0)), expected, word)
   }
-  const deck = prepareDeck(sampleDeck, {})
+  const deck = prepareDecks(defaultDecks, {})
+  assert.equal(deck.length, 400)
+  assert.equal(new Set(deck.map(p => p.word.text)).size, 400)
+  for (const mode of defaultQuestions.modes) assert.equal(filterDeck(deck, { modes: [mode], length: null }).length, 100)
+  assert.equal(Math.max(...defaultDecks.long.words.map(w => Array.from(w.reading.normalize('NFKC')).length)), 140)
+  for (const prompt of deck) type(prompt.word.reading, prompt.graph.display[0])
   const set = randomSet(deck, () => .25)
   assert.equal(new Set(set.map(x => x.word.id)).size, set.length)
   assert(set.reduce((a, p) => a + p.word.min, 0) >= 300)
@@ -81,9 +88,43 @@ test('最短経路は表示優先設定から独立しランダム出題の重�
   const duplicate = prepareDeck({ version: 'x', words: [{ text: 'A', reading: 'あ' }, { text: 'A', reading: 'い' }] }, {})
   assert.equal(duplicate.length, 1)
 })
+
+test('複数出題モード、表示長の境界、空の出題条件と保存用の検証', () => {
+  const make = (mode, list) => prepareDeck({ version: 'test', words: list.map(([text, reading]) => ({ text, reading })) }, {}, mode)
+  const deck = [
+    ...make('words', [['単語', 'たんご'], ['共通', 'きょうつう']]),
+    ...make('simple', [['窓を開ける。', 'まどをあける。'], ['共通', 'きょうつう'], ['字😀、', 'じ、']]),
+    ...make('long', [['前を向く。', 'まえをむく。']])
+  ]
+  assert.equal(filterDeck(deck, { modes: ['words', 'simple'], length: null }).length, 4)
+  assert.deepEqual(filterDeck(deck, { modes: ['simple'], length: { min: 3, max: 6 } }).map(p => p.word.text), ['窓を開ける。', '字😀、'])
+  const filter = { modes: ['simple'], length: { min: 6, max: 6 } }
+  const pool = filterDeck(deck, filter)
+  assert.equal(pool.length, 1)
+  assert.throws(() => randomSet(pool), /300/)
+  assert.equal(validQuestions({ modes: [], length: null }), false)
+  assert.equal(validQuestions({ modes: ['simple'], length: { min: 7, max: 6 } }), false)
+  let time = 0
+  const plan = { targets: ['ma'], style: 'focus', count: 1, density: 100 }
+  const r = new Recorder('question-snapshot', 1, 0, defaults, pool, { now: () => time, show() {} }, plan, filter)
+  r.begin()
+  for (const key of pool[0].graph.display[0]) {
+    const input = { key, code: key, time: time += 100, handledAt: time, shift: false,
+      alt: false, ctrl: false, meta: false, composing: false, repeat: false }
+    r.capture('keydown', input)
+    r.capture('keyup', input)
+  }
+  const play = r.finish()
+  assert.deepEqual(play.session.questions, filter)
+  assert.deepEqual(parseBackup(JSON.stringify({ format: 'typing-lab', version: 2, plays: [play] })), [play])
+  play.session.questions = { modes: ['words'], length: null }
+  assert.throws(() => parseBackup(JSON.stringify({ format: 'typing-lab', version: 2, plays: [play] })), /参照/)
+})
 test('指標の式、かさ増し耐性と欠損', () => {
-  const a = score(300, 300, 10, 60_000)
-  const b = score(300, 420, 10, 60_000)
+  const adjusted = { steps: 280, ms: 56_000, misses: 10 }
+  const a = score(300, 300, 10, 60_000, adjusted)
+  const b = score(300, 420, 10, 60_000, adjusted)
+  assert.equal(a.anwpm, 300)
   assert.equal(a.score, 300 * (300 / 310) ** 3)
   assert.equal(a.score, b.score)
   assert.equal(a.nAccuracy, b.nAccuracy)
@@ -94,6 +135,8 @@ test('指標の式、かさ増し耐性と欠損', () => {
   assert.equal(internalRate(2, 100, 100), null)
   assert.equal(internalRate(1, 100, 200), null)
   assert.equal(score(0, 0, 0, null).score, null)
+  assert.equal(score(1, 1, 0, 200, { steps: 0, ms: 0, misses: 0 }).anwpm, null)
+  assert.equal(score(2, 2, 0, 200, { steps: 1, ms: 0, misses: 0 }).score, null)
   assert.deepEqual(stats([100, 200, 300, null]), { count: 3, avg: 200, median: 200, p90: 280, sd: Math.sqrt(20_000 / 3), min: 100, max: 300 })
 })
 function fixture() {
@@ -132,6 +175,7 @@ test('イベント列・自動リピート・進行・キー解放の境界と�
   assert.equal(play.session.k, 6)
   assert.equal(play.session.m, 2)
   assert.equal(play.results[0].firstAt, 10)
+  assert.equal(play.results[0].firstAttemptAt, 10)
   assert.equal(play.results[0].firstCorrectAt, 50)
   assert.equal(play.results[0].rkpm, 500)
   assert.equal(play.results[1].complete, false)
@@ -168,9 +212,9 @@ test('N-gram の期待値、ワード境界、ミス分離、押下とロール�
 })
 test('バックアップのラウンドトリップ、型・バージョン・重複の検証', () => {
   const { play } = fixture()
-  const backup = { format: 'typing-lab', version: 1, plays: [play] }
+  const backup = { format: 'typing-lab', version: 2, plays: [play] }
   assert.deepEqual(parseBackup(JSON.stringify(backup)), [play])
-  assert.throws(() => parseBackup(JSON.stringify({ ...backup, version: 2 })), /v1/)
+  assert.throws(() => parseBackup(JSON.stringify({ ...backup, version: 1 })), /v2/)
   assert.throws(() => parseBackup(JSON.stringify({ ...backup, plays: [play, play] })), /重複/)
   const broken = structuredClone(backup)
   broken.plays[0].events[0].order = 3
@@ -179,10 +223,10 @@ test('バックアップのラウンドトリップ、型・バージョン・�
 })
 test('最速完了時間の比較では同一試行のミスを使用', () => {
   const { play } = fixture()
-  const fastest = fastestFor(play.results[0], '1')
-  assert.equal(fastest.elapsed, 410)
+  const fastest = fastestFor(play.results[0], '2')
+  assert.equal(fastest.elapsed, 400)
   assert.equal(fastest.m, 2)
-  assert.equal(fastestFor(play.results[1], '1'), null)
+  assert.equal(fastestFor(play.results[1], '2'), null)
   assert.equal(better({ ...fastest, m: 1 }, fastest), true)
   assert.equal(better({ ...fastest, elapsed: fastest.elapsed + 1, m: 0 }, fastest), false)
 })
@@ -201,7 +245,7 @@ test('合成ログ約40万件を統計化し、出現回数が保持される', 
 test('v0.2: ワード単体と累積、色分け用の時間、ミスと押下の対応', () => {
   const { play } = fixture()
   const report = replay(play)
-  assert.deepEqual(report.words[0].perWord, score(4, 4, 2, 410))
+  assert.deepEqual(report.words[0].perWord, score(4, 4, 2, 410, { steps: 3, ms: 400, misses: 2 }))
   assert.deepEqual(report.words[0].perWord, report.words[0].cumulative)
   assert.equal(report.words[0].keys[0].interval, null)
   assert.equal(report.words[0].keys[0].misses[0].key, 'x')
@@ -226,11 +270,11 @@ test('v0.2: 累積値はワード境界、反実仮想の T と M を検算', ()
   Object.assign(play.session, { status: 'complete', n: 8 })
   const report = replay(play)
   const second = report.words[1]
-  assert.deepEqual(second.cumulative, score(8, 6, 2, 550))
-  assert.deepEqual(second.perWord, score(4, 2, 0, 140))
+  assert.deepEqual(second.cumulative, score(8, 6, 2, 550, { steps: 6, ms: 480, misses: 2 }))
+  assert.deepEqual(second.perWord, score(4, 2, 0, 140, { steps: 3, ms: 80, misses: 0 }))
   assert.notEqual(second.perWord.score, second.cumulative.score)
-  assert.equal(report.noMisses, score(8, 6, 0, 540).score)
-  assert.equal(report.noStalls, score(8, 6, 2, 440).score)
+  assert.equal(report.noMisses, score(8, 6, 0, null, { steps: 6, ms: 470, misses: 0 }).score)
+  assert.equal(report.noStalls, score(8, 6, 2, null, { steps: 6, ms: 370, misses: 2 }).score)
 })
 
 test('v0.2: 過去比較は時系列とワード位置を厳密に絞り込み、3計測から表示', () => {
@@ -241,6 +285,7 @@ test('v0.2: 過去比較は時系列とワード位置を厳密に絞り込み�
   comparisons.add({ ...play, session: { ...play.session, date: 11 } })
   assert.equal(comparisons.finish().plays, 0)
   comparisons.add(play)
+  comparisons.add({ ...play, session: { ...play.session, mode: 'practice', scoreVersion: null } })
   assert.equal(measured(comparisons.finish().bigrams.get('bc')), null)
   comparisons.add(play)
   comparisons.add({ ...play, session: { ...play.session, scoreVersion: 'other', date: 2 } })
@@ -249,11 +294,11 @@ test('v0.2: 過去比較は時系列とワード位置を厳密に絞り込み�
   assert.equal(measured(snapshot.all).median, 90)
   assert.deepEqual(measured(snapshot.bigrams.get('bc')), { count: 6, average: 90, median: 90 })
   assert.deepEqual(measured(snapshot.positions.get(positionKey(play.results[0].wordId, 2, 'bc'))), { count: 3, average: 100, median: 100 })
-  assert.equal(snapshot.bestScores.get(play.results[0].wordId), score(4, 4, 2, 410).score)
+  assert.equal(snapshot.bestScores.get(play.results[0].wordId), score(4, 4, 2, 410, { steps: 3, ms: 400, misses: 2 }).score)
   assert.equal(snapshot.bestScores.has(play.results[1].wordId), false)
 })
 
-test('v0.2: 閾値の境界と設定検証、v0.1 の設定オブジェクトはそのまま復元', () => {
+test('閾値の境界と設定検証、旧方式のバックアップを区別する', () => {
   assert.equal(validTiming(timingDefaults), true)
   assert.equal(validTiming({ ...timingDefaults, slower: 1.25 }), false)
   assert.equal(validTiming({ ...timingDefaults, colors: { ...timingDefaults.colors, fast: 'red' } }), false)
@@ -263,6 +308,97 @@ test('v0.2: 閾値の境界と設定検証、v0.1 の設定オブジェクトは
   assert.equal(timingBand(100, 0, timingDefaults), 'unknown')
   const { play } = fixture()
   const old = { ...play, session: { ...play.session, gameVersion: '0.1.0', settings: { theme: 'light', sound: false, preferences: {} } } }
-  const restored = parseBackup(JSON.stringify({ format: 'typing-lab', version: 1, plays: [old] }))
-  assert.deepEqual(restored, [old])
+  assert.throws(() => parseBackup(JSON.stringify({ format: 'typing-lab', version: 1, plays: [old] })), /v2/)
+  assert.throws(() => parseBackup(JSON.stringify({ format: 'typing-lab', version: 2, plays: [old] })), /参照/)
+})
+
+test('1秒猶予の境界、初手ミス、対象外のキー、異なる正打鍵数', () => {
+  function run(spelling, t, invalid = false) {
+    let now = 0
+    const deck = prepareDeck({ version: 'test', words: [{ text: 'し', reading: 'し' }] }, {})
+    const r = new Recorder('score', 0, 0, defaults, deck, { now: () => now, show() {} })
+    const tap = (time, key, extras = {}) => {
+      now = time
+      const input = { key, code: key, time, handledAt: time, shift: false, ctrl: false, alt: false,
+        meta: false, composing: false, repeat: false, ...extras }
+      r.capture('keydown', input)
+      r.capture('keyup', input)
+    }
+    tap(0, 'x')
+    r.begin()
+    tap(50, 'Shift')
+    tap(70, 's', { ctrl: true })
+    tap(80, 's', { composing: true })
+    tap(90, 's', { repeat: true })
+    if (invalid) tap(t, 'x')
+    const keys = [...spelling]
+    keys.forEach((key, i) => tap(t + (invalid ? 100 : 0) + i * 150 / (keys.length - 1), key))
+    return r.finish()
+  }
+  const early = run('si', 150)
+  const boundary = run('si', 1000)
+  const late = run('si', 1001)
+  assert.equal(adjustedTime(early.results[0]), 150)
+  assert.equal(adjustedTime(boundary.results[0]), 150)
+  assert.equal(adjustedTime(late.results[0]), 151)
+  assert.equal(early.session.score, boundary.session.score)
+  assert.equal(early.session.score, run('shi', 150).session.score)
+  assert.equal(early.results[0].firstAt, 50)
+  assert.equal(early.results[0].firstAttemptAt, 150)
+  const miss = run('si', 950, true)
+  assert.equal(miss.results[0].firstAttemptAt, 950)
+  assert.equal(adjustedTime(miss.results[0]), 250)
+  assert.equal(miss.session.score, 240 * (2 / 3) ** 3)
+})
+
+test('別表記の検索と複合出題、出題経路と実入力を別々に保存する', async () => {
+  const deck = prepareDeck({ version: 'practice', words: [
+    { text: '静かに着く', reading: 'しずかにつく' },
+    { text: '小さな地図', reading: 'ちいさなちず' },
+    { text: '下に着く', reading: 'したにつく' }
+  ] }, { し: 'si', つ: 'tu' })
+  const index = await createPracticeIndex(deck)
+  assert.deepEqual(searchPractice(index, 'shi'), { eligible: 2, preferred: 0 })
+  assert.equal(searchPractice(index, 'zu').eligible, 2)
+  assert(routeFor(deck[0].graph, ['shi', 'tsu']).includes('tsu'))
+  const plan = { targets: ['shi', 'tsu'], style: 'combined', count: 1, density: 100 }
+  const chosen = practiceSet(index, plan, () => .99)
+  assert(chosen[0].preferredPath.includes('shi') && chosen[0].preferredPath.includes('tsu'))
+  let time = 0
+  const recorder = new Recorder('practice', 1, 0, defaults, chosen, { now: () => time, show() {} }, plan)
+  recorder.begin()
+  for (const key of chosen[0].graph.display[0]) {
+    const input = { key, code: key, time: time += 100, handledAt: time, shift: false,
+      alt: false, ctrl: false, meta: false, composing: false, repeat: false }
+    recorder.capture('keydown', input)
+    recorder.capture('keyup', input)
+  }
+  const play = recorder.finish()
+  assert.equal(play.session.mode, 'practice')
+  assert.equal(play.session.status, 'complete')
+  for (const field of ['score', 'anwpm', 'priorBest', 'theoretical', 'scoreVersion']) assert.equal(play.session[field], null)
+  const report = practiceReport(play, [], [play])
+  assert.deepEqual(report.rows.map(row => [row.offered, row.typed, row.transfer.beforeMs]), [[1, 0, null], [1, 0, null]])
+  assert.deepEqual(parseBackup(JSON.stringify({ format: 'typing-lab', version: 2, plays: [play] })), [play])
+  play.session.score = 1
+  assert.throws(() => parseBackup(JSON.stringify({ format: 'typing-lab', version: 2, plays: [play] })), /参照/)
+})
+
+test('弱点と転移は通常完走と閾値を使い、転移は問題と位置の一致が必要', () => {
+  const { play } = fixture()
+  const normal = { ...play, session: { ...play.session, status: 'complete' } }
+  const practice = { ...normal, session: { ...normal.session, mode: 'practice',
+    practice: { targets: ['ca'], count: 2, density: 100, style: 'focus' } } }
+  const baseline = Array(5).fill(normal)
+  const weak = weaknessReport([...baseline, practice])
+  assert.equal(weak.speed.find(row => row.target === 'ca').count, 5)
+  assert.equal(weak.speed.find(row => row.target === 'ca').speed, 400)
+  assert.equal(weaknessReport([normal]).speed.length, 0)
+  const later = structuredClone(normal)
+  later.events.find(event => event.order === 0 && event.judgment === 'correct' && event.position === 3).time -= 50
+  const matched = practiceReport(practice, baseline, Array(5).fill(later)).rows[0].transfer
+  assert.deepEqual([matched.timingPairs, matched.beforeMs, matched.afterMs], [5, 200, 150])
+  later.results[0].wordId = 'different'
+  const unmatched = practiceReport(practice, baseline, Array(5).fill(later)).rows[0].transfer
+  assert.deepEqual([unmatched.timingPairs, unmatched.beforeMs, unmatched.observedAfter], [0, null, 5])
 })
