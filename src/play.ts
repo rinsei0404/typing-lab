@@ -1,0 +1,145 @@
+import { RomanInput } from './roman'
+import { internalRate, mean, score } from './metrics'
+import { GAME_VERSION, ROMAN_VERSION, SCORE_VERSION, TARGET, type FocusMark, type KeyEvent, type KeyInput, type Play, type Settings, type WordResult } from './types'
+import type { Prompt } from './words'
+
+type Hooks = {
+  now: () => number
+  show: (prompt: Prompt, result: WordResult, input: RomanInput) => void
+}
+export class Recorder {
+  phase: 'countdown' | 'play' | 'finish' = 'countdown'
+  completedN = 0
+  completedK = 0
+  completedM = 0
+  completedWords = 0
+  events: KeyEvent[] = []
+  results: WordResult[] = []
+  focus: FocusMark[] = []
+  input: RomanInput | null = null
+  reason: Play['session']['reason'] = 'escape'
+  endedAt = 0
+  private held = new Map<string, KeyEvent>()
+
+  constructor(readonly id: string, readonly date: number, readonly timeOrigin: number,
+    readonly settings: Settings, private prompts: Prompt[], private hooks: Hooks) {}
+
+  get word() { return this.results.at(-1) }
+  get heldCount() { return this.held.size }
+  begin() {
+    this.phase = 'play'
+    this.nextWord()
+  }
+  private nextWord() {
+    const order = this.results.length
+    const prompt = this.prompts[order]
+    const switchAt = this.hooks.now()
+    const row: WordResult = {
+      sessionId: this.id, wordId: prompt.word.id, order, n: prompt.word.min,
+      switchAt, displayAt: switchAt, frameBeforePaint: null, followingFrame: null,
+      firstAt: null, firstCorrectAt: null, lastCorrectAt: null, path: '',
+      k: 0, m: 0, complete: false, rkpm: null, nrkpm: null
+    }
+    this.input = new RomanInput(prompt.graph)
+    this.results.push(row)
+    this.hooks.show(prompt, row, this.input)
+  }
+  stop(reason: Play['session']['reason'], time: number) {
+    if (this.phase === 'finish') return
+    this.reason = reason
+    this.endedAt = time
+    this.phase = 'finish'
+  }
+  markFocus(mark: FocusMark) {
+    this.focus.push(mark)
+    this.stop('focus', mark.time)
+  }
+  capture(type: KeyEvent['type'], key: KeyInput) {
+    const identity = key.code || key.key
+    const down = this.held.get(identity)
+    if (this.phase === 'finish' && (type !== 'keyup' || !down)) return null
+    const active = this.phase === 'play' ? this.word! : null
+    const state = active ? this.input! : null
+    const printable = key.key.length === 1 && /^[\x20-\x7E]$/.test(key.key)
+      && !key.ctrl && !key.alt && !key.meta && !key.composing
+    const normalized = printable ? key.key.toLowerCase() : null
+    const seq = this.events.length
+    const event: KeyEvent = {
+      ...key, id: this.id + ':' + seq, sessionId: this.id, seq, type, phase: this.phase,
+      wordId: active?.wordId ?? null, order: active?.order ?? null,
+      judgment: null, position: state?.path.length ?? null,
+      candidates: state?.candidates ?? [], preferred: state?.display.charAt(state.path.length) || null,
+      path: state?.path ?? null, downId: null, input: normalized
+    }
+    this.events.push(event)
+
+    if (type === 'keyup') {
+      event.downId = down?.id ?? null
+      this.held.delete(identity)
+      return event
+    }
+
+    const repeated = key.repeat || Boolean(down)
+    if (!repeated) this.held.set(identity, event)
+    if (repeated) {
+      event.judgment = 'repeat'
+      event.downId = down?.id ?? null
+      return event
+    }
+    if (key.key === 'Escape') {
+      event.judgment = 'control'
+      this.stop('escape', key.time)
+      return event
+    }
+    if (active) active.firstAt ??= Math.max(key.time, active.displayAt)
+    if (!active || !normalized || !state) {
+      event.judgment = 'control'
+      return event
+    }
+    if (!state.push(normalized)) {
+      event.judgment = 'miss'
+      active.m++
+      return event
+    }
+
+    event.judgment = 'correct'
+    event.path = state.path
+    const acceptedAt = Math.max(key.time, active.displayAt, active.lastCorrectAt ?? 0)
+    active.firstCorrectAt ??= acceptedAt
+    active.lastCorrectAt = acceptedAt
+    active.path = state.path
+    active.k++
+    if (!state.complete) return event
+    active.complete = true
+    active.rkpm = internalRate(active.k, active.firstCorrectAt, acceptedAt)
+    active.nrkpm = internalRate(active.n, active.firstCorrectAt, acceptedAt)
+    this.completedN += active.n
+    this.completedK += active.k
+    this.completedM += active.m
+    this.completedWords++
+    if (this.completedN >= TARGET) this.stop('target', acceptedAt)
+    else if (this.results.length >= this.prompts.length) this.stop('pool', acceptedAt)
+    else this.nextWord()
+    return event
+  }
+  finish(): Play {
+    const start = this.results[0]?.displayAt ?? null
+    const lastCorrect = this.results.findLast(w => w.lastCorrectAt !== null)?.lastCorrectAt ?? null
+    const elapsed = start !== null && lastCorrect !== null ? Math.max(0, lastCorrect - start) : null
+    const k = this.results.reduce((sum, w) => sum + w.k, 0)
+    const m = this.results.reduce((sum, w) => sum + w.m, 0)
+    return {
+      session: {
+        ...score(this.completedN, k, m, elapsed), id: this.id, date: this.date, settings: this.settings,
+        status: this.reason === 'target' ? 'complete' : 'interrupted', reason: this.reason,
+        gameVersion: GAME_VERSION, scoreVersion: SCORE_VERSION, romanVersion: ROMAN_VERSION,
+        n: this.completedN, k, m, elapsed, start, end: this.endedAt, timeOrigin: this.timeOrigin, focus: this.focus,
+        initial: mean(this.results.map(w => w.firstAt === null ? null : w.firstAt - w.displayAt)),
+        firstCorrect: mean(this.results.map(w => w.firstCorrectAt === null ? null : w.firstCorrectAt - w.displayAt)),
+        rkpm: mean(this.results.map(w => w.rkpm)), nrkpm: mean(this.results.map(w => w.nrkpm)),
+        theoretical: null, priorBest: null, historicalWords: 0, fallbackWords: 0
+      },
+      results: this.results, words: this.prompts.slice(0, this.results.length).map(p => p.word), events: this.events
+    }
+  }
+}
