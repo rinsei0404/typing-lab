@@ -1,40 +1,126 @@
 # データベース仕様
 
-IndexedDB 名は `typing-lab-v03`、現行スキーマは **3** です。`date` は Unix 時刻のミリ秒、プレー内時刻は `performance.timeOrigin` からの浮動小数点ミリ秒です。欠損は `null`、出題順とイベント順は0始まりです。
+IndexedDB 名は `typing-lab-v04`、現行スキーマは **4** です。`date` は Unix 時刻のミリ秒、プレー内時刻は `performance.timeOrigin` からの浮動小数点ミリ秒です。欠損は `null`、出題順とイベント順は0始まりです。
 
 | ストア | 主キー | インデックス | 用途 |
 | --- | --- | --- | --- |
-| `sessions` | `id` | `date`、`modeDate=[mode, date]`、`best=[mode, status, scoreVersion, score]` | プレーと集計スナップショット |
+| `sessions` | `id` | `date`、`modeDate=[mode, date]`、`best=[discipline, competitionVersion, status, scoreVersion, score]` | プレーと集計スナップショット |
 | `words` | `id` | | 日本語表記・読み・問題集版 |
 | `results` | `[sessionId, order]` | `session=sessionId` | 出題順、ワード別成績・計測時刻 |
 | `events` | `[sessionId, seq]` | `session=sessionId` | 受信したキーイベントと判定 |
-| `fastest` | `[scoreVersion, wordId]` | | 通常プレーでの最短有効入力時間と同一試行のミス |
-| `prefs` | `settings` または `deck` | | 現在の設定と問題集 |
+| `fastest` | `[scoreVersion, wordId]` | | 競技での最短有効入力時間と同一試行のミス |
+| `prefs` | 設定の識別子 | | 現在の設定、出題条件、問題集 |
 
 ## レコード
 
-- **Session**。 `id` は UUID。`mode` は `normal` または `practice`、`practice` は練習の `targets/style/count/density`（通常では `null`）。`date`、`status`（`complete`／`interrupted`）、`reason`（`target`／`escape`／`focus`／`pool`）、`timeOrigin`、`start`（第一問DOM更新完了）、`end`（完走・中断時刻）、`elapsed`（表示から最後の正打鍵まで）、`focus`（種類・時刻）。成績は `n/k/m`、`wpm/nwpm/anwpm/accuracy/nAccuracy/score`、`initial/firstCorrect/rkpm/nrkpm`、`priorBest/theoretical/historicalWords/fallbackWords` です。`settings` のスナップショットと `gameVersion/romanVersion/scoreVersion` を保存します。練習では `score/anwpm/priorBest/theoretical/scoreVersion` は `null` です。
-- **Word**。 `id` は `[version, text, reading, min]` をJSON文字列化したもの。 `text` と `reading` は表示文と正規化済み読み。 `min` は最短打鍵数。
+- **Session**。`id` は UUID。`mode` は `competition`、`custom`、`practice` のいずれか。`practice` は練習の `targets/style/count/density`。`date`、`status`（`complete`／`interrupted`）、`reason`（`target`／`escape`／`focus`／`pool`）、`timeOrigin`、`start`（第一問 DOM 更新完了）、`end`（完走・中断時刻）、`elapsed`（表示から最後の正打鍵まで）、`focus`（種類・時刻）を保存します。成績は `n/k/m`、`wpm/nwpm/anwpm/accuracy/nAccuracy/score`、`initial/firstCorrect/rkpm/nrkpm`、`priorBest/theoretical/historicalWords/fallbackWords` です。`settings` のスナップショットと `gameVersion/romanVersion/scoreVersion` を保存します。練習の `score/anwpm/priorBest/theoretical/scoreVersion` は `null`、カスタムの `priorBest/theoretical` は `null` です。
+- **Word**。`id` は `[version, text, reading, min, questionMode]` を JSON 文字列化したもの。`text` と `reading` は表示文と正規化済み読み。`min` は最短打鍵数。
 - **WordResult**。 `sessionId/wordId/order/n`、`switchAt/displayAt/frameBeforePaint/followingFrame`、`firstAt/firstAttemptAt/firstCorrectAt/lastCorrectAt`、`path`（実際に受理したローマ字列）、`offeredPath`（練習で最初に表示した経路、通常では `null`）、`k/m/complete/rkpm/nrkpm`。出題・実入力の回数は保存した2つの経路から再集計します。
 - **KeyEvent**。 `id = sessionId + ':' + seq`、`sessionId/wordId/order/seq/type/phase`、`time/handledAt`、`key/code/repeat/shift/ctrl/alt/meta/composing`、`judgment`（`correct`、`miss`、`control`、`repeat`、解放時は `null`）、`position/candidates/preferred`（入力前の受理済み打鍵数、有効キー候補、優先表示キー）、`path`（正打鍵時は入力後の受理済み経路、それ以外は入力前）、`input`（判定用に正規化した文字）、`downId`（解放またはリピートの元の押下ID）。出題前と終了後の解放では出題順・ワードIDは `null`。順番をまたいだ解放は、その時点の出題情報と元の `downId` の両方を持ちます。
 
 完全な型定義は `src/types.ts` にあります。
 
+### v0.5 で追加したリプレイ用フィールド
+
+| フィールド | 記録内容 |
+| --- | --- |
+| `WordResult.initialDisplay` | 出題時のローマ字表示。各問題につき1回保存します。 |
+| `KeyEvent.displayTail` | 別表記の受理で表示経路が変わった場合の新しい未入力接尾辞。受理済み `path` と連結すればその時点の表示になります。 |
+| `KeyEvent.normalized` | 正打鍵を受理した直後の正規化進捗。現在の入力判定を使わずにゴーストと比較するために保存します。 |
+
+3フィールドは任意です。旧プレーは既存の `offeredPath`、`preferred`、`path`、イベント時刻と `seq` から確定できる範囲で再生します。`displayAt` は出題順、完了時刻は `complete` と `lastCorrectAt`、押下と解放の関係は `downId` で再構築します。リプレイの索引、タイムライン、Flight Time・重複時間などは計算し直します。
+
 ## 保存・移行・再集計
 
 - プレーデータ、ワード定義、最速キャッシュは単一の書き込みトランザクションで保存します。トランザクション完了後に「保存済み」と表示します。
-- 通常と練習は共通のストアを使い、`modeDate` で分けて読み込みます。総合自己ベストは通常完走かつ同じスコア方式から取得します。`fastest` には通常プレーの完了ワードだけを書き込みます。
-- 生ログバックアップの外枠は `{"format":"typing-lab","version":2,"plays":[...]}` です。通常と練習の各プレーが `session, words, results, events` を持ち、復元時に通常用キャッシュを再構築します。練習データに競技スコアが入っている場合や旧スコア方式の記録は形式エラーとして扱います。全生データには各プレー当時の設定と実際に出題した問題が入ります。現行の問題集は別に出力できます。
+- 各種記録は共通のストアを使い、`modeDate` で分けて読み込みます。正式な自己ベストは同じ種目・競技規則・スコア方式の競技完走記録から取得します。`fastest` には競技の完了ワードを書き込みます。理論スコアはこのキャッシュを同じ問題 ID で参照します。
+- 生ログバックアップの外枠は `{"format":"typing-lab","version":3,"plays":[...]}` です。各プレーが `session, words, results, events` を持ち、復元時に競技用キャッシュを再構築します。競技の終了条件と問題集の版を検証し、出題した問題を標準問題集と照合します。カスタム・練習のスコア関連欄も検証します。全生データには各プレー当時の設定と実際に出題した問題が入ります。現行の問題集は別に出力できます。
 - 復元では形式、バージョン、各フィールド、参照整合性、件数、順序を検証します。ファイル内で同一プレーIDが重複したらファイルを拒否します。ストレージに存在するプレーIDは全体をスキップします。新規プレーが既存の問題IDと矛盾する場合は復元全体をロールバックします。保存済みの理論スコア・当時の自己ベスト差はスナップショットを維持します。
 - CSVは表示中の期間・絞り込みで出力します。時間は列名に記載した単位、率は0〜1。内部精度を保持し、UTF-8 BOM付きで出力します。
 - 全削除は確認後にプレー、ワード、結果、イベント、最速キャッシュをまとめて消去します。現在の設定と問題集は維持します。
 
-## v0.3 の初回起動とバージョン管理
+## 互換性とバージョン管理
 
-v0.3 は新規データベースを作成して初期状態で始まります。旧版の `typing-lab` は旧版の HTML で引き続き参照できます。現行はスキーマ3、バックアップ形式2、通常スコア方式2、ローマ字規則1です。設定は `prefs` の `settings` に保存し、`correctSound` と `missSound` はそれぞれ `enabled`・0〜1の `volume`、`countdown` は0〜5秒の整数です。履歴の推移、文字別計測、練習効果の比較は保存済みデータから再計算します。
+v0.5 は v0.4 のデータベースをそのまま開き、両バージョンの JSON v3 を復元できます。旧版の `typing-lab` と `typing-lab-v03` は対応する旧版の HTML で参照できます。現行はスキーマ4、バックアップ形式3、スコア方式2、ローマ字規則1、競技規則1です。`gameVersion` で当時のゴースト方式を選択します。競技の固定問数・標準問題集を今後変更する場合は、競技規則と該当問題集の版を更新します。設定は `prefs` の `settings` に保存し、`correctSound` と `missSound` はそれぞれ `enabled`・0〜1の `volume`、`countdown` は0〜5秒の整数です。
 
-## v0.3.1 の出題条件
+## 出題条件とペース目標
 
-- 通常と練習の `session.questions` に選択した `modes`（`words/simple/short/long` の配列）と `length`（`{min,max}` または制限を無効にした場合の `null`）を保存します。`words` の実際の出題モードは `questionMode` で識別し、新しい問題 ID にも含めます。
-- 履歴では単独で選んだモード、複数モード、旧記録と、文字数条件の有無・範囲完全一致で絞り込めます。画面の絞り込み内自己ベストは条件内の通常完走から算出します。総合自己ベストは全出題条件の通常完走を対象にします。
-- `prefs.question-filter` は最近の有効な出題条件、`prefs.question-decks` は編集したモード別問題集です。v0.3.0 の問題集設定は v0.3.1 の初期問題集には適用しません。新しいフィールドはバックアップ形式 v2 に含み、条件フィールドを持たない v0.3.0 のセッションは旧記録として扱います。DBのストアとインデックス、バックアップの外枠、スコア方式は従来と同じです。
+- `session.questions` に選択した `modes`（`words/simple/short/long`）と `length`（`{min,max}` または制限なしの `null`）を保存します。競技では選択した1種目を `discipline` に、競技規則を `competitionVersion` に記録します。
+- `goal` は `{unit,value}` です。競技と練習は `questions`、カスタムは `keys` です。`sources` には選択モードごとの問題集の版と `standard`（標準問題集かどうか）を保存します。`results.order` が実際の出題順です。
+- `paceTarget` は競技・カスタムで使った目標 Score、ペース設定が無効の場合と練習は `null` です。`prefs.question-filter` は最近の出題条件、`prefs.question-decks` は編集したモード別問題集、`prefs.launch` はホームの種目・カスタム目標・ペース設定です。
+
+## v0.6 のオンライン保存
+
+ローカルは同じ IndexedDB（スキーマ4）と JSON v3 を使います。アカウント作成後にクラウド保存へ同意し、個別に選んだプレーを Supabase に保存します。ダウンロードした記録はメモリーでリプレイするか、既存形式の JSON として出力できます。端末の履歴に入れるには、既存の「バックアップから復元」を使います。
+
+クラウドのテーブルとバケットは [SQL マイグレーション](../supabase/migrations/202612020001_typing_lab_cloud.sql) で作成します。`AUTH_USERS` は Supabase が管理する `auth.users` です。`LOG_OBJECT` は非公開バケット内のオブジェクトで、その関係はストレージポリシーと完了時の検査で管理します。
+
+```mermaid
+erDiagram
+    AUTH_USERS ||--o| PROFILES : owns
+    AUTH_USERS ||--o{ CONSENTS : gives
+    AUTH_USERS ||--o{ SESSIONS : owns
+    AUTH_USERS ||--o{ PROBLEMS : owns
+    SESSIONS ||--o{ WORD_RESULTS : includes
+    PROBLEMS ||--o{ WORD_RESULTS : describes
+    SESSIONS ||--|| LOG_FILES : tracks
+    LOG_FILES ||..o| LOG_OBJECT : references
+    PROFILES {
+        uuid user_id PK
+    }
+    CONSENTS {
+        uuid user_id PK
+        text purpose PK
+        int version PK
+    }
+    SESSIONS {
+        uuid user_id PK
+        uuid id PK
+        jsonb session_data
+    }
+    PROBLEMS {
+        uuid user_id PK
+        text problem_key PK
+        jsonb word_data
+    }
+    WORD_RESULTS {
+        uuid user_id PK
+        uuid session_id PK
+        int result_order PK
+        text problem_key FK
+    }
+    LOG_FILES {
+        uuid user_id PK
+        uuid session_id PK
+        text state
+        text raw_sha256
+    }
+```
+
+| `public` のテーブル | 内容 |
+| --- | --- |
+| `typing_lab_profiles` | Auth UUID、表示名、作成・更新日時。アカウント作成日時は Auth にあります。 |
+| `typing_lab_consents` | ユーザー・目的・版単位に有効状態と日時。研究用途の提供は無効です。 |
+| `typing_lab_sessions` | JSON v3 のプレー概要。日時は Unix ミリ秒、プレー内時刻は従来仕様どおり。競技／カスタム／練習、競技種目、規則版・Score 方式を個別に保存します。完了問の有効時間は問題別の記録から `adjustedTime` で再計算します。 |
+| `typing_lab_problems` | 問題IDの SHA-256 をキーとするユーザー内の重複排除。問題集版・日本語・読み・最短打鍵数のスナップショットを保存し、標準問題集とカスタムを扱います。 |
+| `typing_lab_word_results` | 出題順と問題参照、入力経路、初回・完了時刻、各種速度。既存のペース差はセッションの目標と問題時刻から再計算します。 |
+| `typing_lab_log_files` | ログ形式、件数、サイズ、メタデータとログの SHA-256、保存状態・確定日時。ユーザーとプレーの UUID から非公開バケット内のパスを決定します。 |
+
+ユーザーIDを複合主キー・外部キーに含め、セッションからワード・ログへの参照も同じ所有者に制約します。履歴用インデックスは所有者・プレー日時・UUID、競技集計用にはモード・種目・競技規則とスコア方式の版を含めます。標準問題の定義はブラウザと既存問題集が管理し、クラウドのプレーはその記録時点の問題を持ちます。スコアはクライアント由来の参考値です。
+
+既存の UUID はそのままクラウド ID として使い、旧形式の文字列 ID は名前空間を加えた SHA-256 から UUID に変換します。元 ID は端末・バックアップに保持します。クラウドで同じ所有者・同じ ID を保存する際は、概要とログの SHA-256 が一致するときだけ再試行として受け付けます。
+
+### 保存と削除の状態
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: DBへ概要とログ情報を登録
+    pending --> ready: オブジェクトの存在・所有者・サイズを検証
+    pending --> deleting: 削除を開始
+    ready --> deleting: 削除を開始
+    deleting --> [*]: Storageの削除後にDBを削除
+```
+
+アップロードは同意状態確認、DB 予約、gzip 保存、完了確定の順です。処理がオブジェクト保存の直後で止まった場合は、再試行時に既存オブジェクトをダウンロードしてハッシュを照合します。ダウンロードは保存済み状態のみをゲームに表示し、ログとメタデータのハッシュ・件数・参照を再検証します。削除途中はダウンロード可能な記録一覧から外れ、削除の再試行を表示します。Storage オブジェクト削除完了後、DB のプレーと、他から参照されていない問題を削除します。
+
+ログは UTF-8 JSON の `{version:1,events:[…]}` を gzip 圧縮したものです。元の JSON v3 の定義済みフィールドを復元できます。クラウドの上限は1件につき圧縮後2 MiB、展開後24 MiB、50,000イベント、1,000問です。展開ストリームを上限付きで読んでから解析します。端末のみの保存は従来の制約に従います。 [セキュリティ仕様](security.md)

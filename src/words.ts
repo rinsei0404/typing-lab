@@ -3,7 +3,7 @@ import simple from '../data/simple.json'
 import short from '../data/short.json'
 import long from '../data/long.json'
 import { compileRoman, normalizeReading, type RomanGraph } from './roman'
-import { questionModes, TARGET, type QuestionFilter, type QuestionMode, type Word } from './types'
+import { questionModes, TARGET, type Goal, type QuestionFilter, type QuestionMode, type Word } from './types'
 
 export type Prompt = { word: Word; graph: RomanGraph; preferredPath?: string }
 type Deck = { version: string; words: { text: string; reading: string }[] }
@@ -61,19 +61,24 @@ export function prepareDeck(raw: unknown, preferences: Record<string, string>, q
   }
   return [...unique.values()]
 }
-export function randomSet(deck: Prompt[], rng = Math.random) {
+export function randomSet(deck: Prompt[], rng = Math.random, goal: Goal = { unit: 'keys', value: TARGET }) {
+  if (!Number.isSafeInteger(goal.value) || goal.value < 1) throw new Error('終了条件は正の整数で指定してください。')
   const shuffled = [...deck]
   for (let i = shuffled.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1))
     ;[shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]
   }
+  if (goal.unit === 'questions') {
+    if (shuffled.length < goal.value) throw new Error('出題には異なる問題が ' + goal.value + ' 問必要です。')
+    return shuffled.slice(0, goal.value)
+  }
   let n = 0
   const set: Prompt[] = []
   for (const prompt of shuffled) {
-    if (n >= TARGET) break
+    if (n >= goal.value) break
     set.push(prompt)
     n += prompt.word.min
   }
-  if (n < TARGET) throw new Error('問題集の最短打鍵数が合計300に届きません。問題を追加してください。')
+  if (n < goal.value) throw new Error('出題条件内の最短打鍵数が合計 ' + goal.value + ' に届きません。')
   return set
 }

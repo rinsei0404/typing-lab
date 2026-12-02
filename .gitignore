@@ -22,6 +22,8 @@ secrets.*
 credentials.*
 api-key.*
 api-keys.*
+supabase/.temp/
+supabase/.branches/
 *.pem
 *.key
 *.p12
@@ -39,6 +41,8 @@ play-data/
 *.db-*
 *.bak
 *.backup
+*.json.gz
+*.dump
 
 # JSON exports can be renamed. Keep only the known public JSON files.
 *.json

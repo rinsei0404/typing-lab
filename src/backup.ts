@@ -1,9 +1,10 @@
-import { questionModes, SCORE_VERSION, TARGET, type Play, type QuestionMode, type Settings } from './types'
+import { COMPETITION_RULES_VERSION, competitionCounts, playModes, questionModes, SCORE_VERSION, type Play, type QuestionMode, type Settings } from './types'
 import { validTiming } from './replay'
 import { validPlan } from './practice'
-import { validQuestions } from './words'
+import { defaultDecks, prepareDeck, validQuestions } from './words'
+import { validPaceTarget } from './pace'
 export const BACKUP_FORMAT = 'typing-lab'
-export const BACKUP_VERSION = 2
+export const BACKUP_VERSION = 3
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
@@ -23,28 +24,49 @@ const settings = (x: unknown): x is Settings => object(x) && sound(x.correctSoun
   oneOf(x.theme, ['light', 'dark', 'system']) && object(x.preferences) && Object.values(x.preferences).every(str) &&
   (x.live === undefined || bool(x.live)) && (x.timing === undefined || validTiming(x.timing))
 
-function validPlay(raw: unknown): raw is Play {
+const standardIds: Partial<Record<QuestionMode, Set<string>>> = {}
+
+export function validPlay(raw: unknown): raw is Play {
   if (!object(raw) || !object(raw.session) || !Array.isArray(raw.words) ||
       !Array.isArray(raw.results) || !Array.isArray(raw.events)) return false
   const s = raw.session
   if (!fields(s, 'id gameVersion romanVersion', text) || !settings(s.settings) ||
-      !oneOf(s.mode, ['normal', 'practice']) ||
+      !oneOf(s.mode, playModes) || !object(s.goal) || !oneOf(s.goal.unit, ['keys', 'questions']) ||
+      !int(s.goal.value) || s.goal.value < 1 ||
+      !(s.paceTarget === null || validPaceTarget(s.paceTarget)) ||
+      !Array.isArray(s.sources) || !s.sources.every(d => object(d) && oneOf(d.mode, questionModes) && text(d.version) && bool(d.standard)) ||
+      !unique(s.sources.map(d => d.mode)) ||
       (s.questions !== undefined && !validQuestions(s.questions)) ||
-      (s.mode === 'normal' ? s.scoreVersion !== SCORE_VERSION || s.practice !== null :
+      (s.mode !== 'practice' ? s.scoreVersion !== SCORE_VERSION || s.practice !== null :
         s.scoreVersion !== null || !validPlan(s.practice) ||
         ['score', 'anwpm', 'priorBest', 'theoretical'].some(field => s[field] !== null) ||
-        s.historicalWords !== 0 || s.fallbackWords !== 0) ||
+        s.historicalWords !== 0 || s.fallbackWords !== 0 || s.paceTarget !== null) ||
       !oneOf(s.status, ['complete', 'interrupted']) ||
       !oneOf(s.reason, ['target', 'escape', 'focus', 'pool']) ||
       !fields(s, 'date end timeOrigin', finite) || !fields(s, 'n k m historicalWords fallbackWords', int) ||
       !fields(s, 'elapsed start wpm nwpm anwpm accuracy nAccuracy score initial firstCorrect rkpm nrkpm theoretical priorBest', nullable) ||
       !Array.isArray(s.focus) || !s.focus.every(x => object(x) && finite(x.time) && oneOf(x.type, ['blur', 'hidden', 'pagehide']))) return false
   const questions = validQuestions(s.questions) ? s.questions : undefined
+  const sources = s.sources
+  let officialIds: Set<string> | undefined
+  if (s.mode === 'competition') {
+    const discipline = s.discipline as QuestionMode
+    if (!questionModes.includes(discipline) || s.competitionVersion !== COMPETITION_RULES_VERSION ||
+        s.goal.unit !== 'questions' || s.goal.value !== competitionCounts[discipline] ||
+        questions?.modes.length !== 1 || questions.modes[0] !== discipline || questions.length !== null ||
+        s.sources.length !== 1 || s.sources[0].mode !== discipline || s.sources[0].standard !== true ||
+        s.sources[0].version !== defaultDecks[discipline].version) return false
+    officialIds = standardIds[discipline] ??= new Set(prepareDeck(defaultDecks[discipline], {}, discipline).map(p => p.word.id))
+  } else if (s.discipline !== null || s.competitionVersion !== null || s.priorBest !== null || s.theoretical !== null ||
+      (s.mode === 'practice' ? s.goal.unit !== 'questions' || s.goal.value !== (s.practice as { count: number }).count :
+        s.goal.unit !== 'keys')) return false
   if (!raw.words.every(x => {
     if (!object(x) || !fields(x, 'id text reading version', text) || !int(x.min) || x.min <= 0) return false
     const mode = x.questionMode as QuestionMode | undefined
     if (mode !== undefined && !questionModes.includes(mode)) return false
+    if (officialIds && (x.id !== JSON.stringify([x.version, x.text, x.reading, x.min, mode]) || !officialIds.has(x.id as string))) return false
     if (!questions) return true
+    if (sources.length && !sources.some(d => d.mode === mode && d.version === x.version)) return false
     const length = Array.from(String(x.text)).length
     return mode !== undefined && questions.modes.includes(mode) &&
       (!questions.length || (length >= questions.length.min && length <= questions.length.max))
@@ -56,11 +78,12 @@ function validPlay(raw: unknown): raw is Play {
       words.has(x.wordId) && x.n === words.get(x.wordId) && fields(x, 'switchAt displayAt', finite) &&
       fields(x, 'firstAt firstAttemptAt firstCorrectAt lastCorrectAt frameBeforePaint followingFrame rkpm nrkpm', nullable) &&
       (s.mode === 'practice' ? text(x.offeredPath) : x.offeredPath === null) &&
+      (x.initialDisplay === undefined || text(x.initialDisplay)) &&
       str(x.path) && int(x.k) && x.k === x.path.length && int(x.m) && bool(x.complete))) return false
   if (!unique(rows.map(r => r.wordId))) return false
   if (s.n !== rows.reduce((sum, w) => sum + (w.complete ? w.n : 0), 0) ||
       s.k !== rows.reduce((sum, w) => sum + w.k, 0) || s.m !== rows.reduce((sum, w) => sum + w.m, 0)) return false
-  const goal = validPlan(s.practice) ? raw.results.length === s.practice.count : Number(s.n) >= TARGET
+  const goal = s.goal.unit === 'questions' ? raw.results.length === s.goal.value : Number(s.n) >= s.goal.value
   if ((s.status === 'complete') !== (s.reason === 'target') ||
       (s.status === 'complete' && !goal) ||
       (s.status === 'complete' && !rows.every(w => w.complete))) return false
@@ -75,6 +98,8 @@ function validPlay(raw: unknown): raw is Play {
         !Array.isArray(x.candidates) || !x.candidates.every(str) ||
         !(x.position === null || int(x.position)) ||
         !(x.downId === null || (text(x.downId) && ids.has(x.downId))) ||
+        !(x.displayTail === undefined || (x.judgment === 'correct' && str(x.displayTail))) ||
+        !(x.normalized === undefined || (x.judgment === 'correct' && int(x.normalized) && int(x.order) && x.normalized < (rows[x.order]?.n ?? 0))) ||
         (x.type === 'keyup' ? x.judgment !== null : !oneOf(x.judgment, ['correct', 'miss', 'control', 'repeat']))) return false
     if (x.order === null ? x.wordId !== null : !int(x.order) || rows[x.order]?.wordId !== x.wordId) return false
     if (x.judgment === 'correct') k++
@@ -86,7 +111,7 @@ function validPlay(raw: unknown): raw is Play {
 export function parseBackup(json: string) {
   const raw: unknown = JSON.parse(json)
   if (!object(raw) || raw.format !== BACKUP_FORMAT || raw.version !== BACKUP_VERSION || !Array.isArray(raw.plays))
-    throw new Error('Typing Lab v0.3 のバックアップ（形式 v2）を選んでください。')
+    throw new Error('Typing Lab v0.4〜v0.6 のバックアップ（形式 v3）を選んでください。')
   const plays: Play[] = []
   for (const [index, play] of raw.plays.entries()) {
     if (!validPlay(play)) throw new Error('プレー ' + (index + 1) + ' のデータ形式または参照が不正です。')

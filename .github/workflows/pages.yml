@@ -39,6 +39,8 @@ jobs:
         run: npm run build:public
         env:
           PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          TYPING_LAB_SUPABASE_URL: ${{ vars.TYPING_LAB_SUPABASE_URL }}
+          TYPING_LAB_SUPABASE_PUBLISHABLE_KEY: ${{ vars.TYPING_LAB_SUPABASE_PUBLISHABLE_KEY }}
       - name: Upload site
         uses: actions/upload-pages-artifact@v5
         with:

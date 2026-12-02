@@ -7,6 +7,11 @@ if (basePath && (!/^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(basePath) ||
     basePath.split('/').some(segment => segment === '.' || segment === '..'))) {
   throw new Error('PAGES_BASE_PATH must be / or a site path such as /typing-lab/')
 }
+const url = (process.env.TYPING_LAB_SUPABASE_URL ?? '').trim().replace(/\/$/, '')
+const key = (process.env.TYPING_LAB_SUPABASE_PUBLISHABLE_KEY ?? '').trim()
+if ((url || key) && (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(url) || !/^sb_publishable_[a-zA-Z0-9_-]{16,200}$/.test(key))) {
+  throw new Error('Set a Supabase project URL and a publishable key together. Secret keys are rejected.')
+}
 
 const options = { bundle: true, write: false, format: 'iife', target: 'es2022', legalComments: 'none' }
 const [worker, source, style] = await Promise.all([
@@ -16,7 +21,7 @@ const [worker, source, style] = await Promise.all([
 ])
 const app = await build({
   ...options, entryPoints: ['src/main.ts'],
-  define: { __WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text) }
+  define: { __WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text), __CLOUD_CONFIG__: JSON.stringify(url && key ? { url, key } : null) }
 })
 await mkdir('dist', { recursive: true })
 await writeFile('dist/index.html', source

@@ -32,7 +32,7 @@ def complete_fast(page):
     ms = page.evaluate("""() => {
       let events = 0;
       const start = performance.now();
-      while (document.querySelector('#end-play')?.disabled === false && events < 1300) {
+      while (document.querySelector('#end-play')?.disabled === false && events < 20000) {
         const key = document.querySelector('#current').textContent;
         if (!key) throw Error('empty input');
         const code = /^[a-z]$/.test(key) ? 'Key' + key.toUpperCase() : 'Key:' + key;
@@ -43,7 +43,7 @@ def complete_fast(page):
       }
       return {ms: performance.now() - start, events};
     }""")
-    assert ms["events"] >= 520 and ms["ms"] < 2000, ms
+    assert 0 < ms["events"] < 20000 and ms["ms"] < 2000, ms
     expect(page.locator(".pagehead")).to_contain_text("完走 · 保存済み", timeout=12_000)
     return ms
 
@@ -53,8 +53,16 @@ def go(page, route):
 
 
 def select_question_modes(page, *modes):
+    if page.locator("#play-kind").count():
+        page.locator("#play-kind").select_option("custom")
     for mode in ("words", "simple", "short", "long"):
         page.locator(f'[data-question-mode="{mode}"]').set_checked(mode in modes)
+    page.evaluate("document.activeElement.blur()")
+
+
+def select_competition(page, mode):
+    page.locator("#play-kind").select_option("competition")
+    page.locator("#competition-mode").select_option(mode)
     page.evaluate("document.activeElement.blur()")
 
 
@@ -89,7 +97,7 @@ def check_version_isolation(browser, play):
     page.evaluate("window.seeded")
     expect(page.locator("#begin")).to_be_enabled()
     result = page.evaluate("""() => new Promise((resolve, reject) => {
-      const req = indexedDB.open('typing-lab-v03', 3);
+      const req = indexedDB.open('typing-lab-v04', 4);
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;
@@ -130,7 +138,7 @@ def main():
 
         page.goto(URL)
         expect(page.locator("#begin")).to_be_enabled()
-        select_question_modes(page, "simple")
+        select_competition(page, "simple")
         if os.getenv("TYPING_SCREENSHOT"):
             page.screenshot(path=os.getenv("TYPING_SCREENSHOT"))
         start(page)
@@ -225,7 +233,7 @@ def main():
         broken = folder / "broken.json"
         broken.write_text(json.dumps({"format": "typing-lab", "version": 999, "plays": []}))
         page.locator("#restore-file").set_input_files(broken)
-        expect(page.locator("#notice")).to_contain_text("形式 v2")
+        expect(page.locator("#notice")).to_contain_text("形式 v3")
         expect(page.locator("#backup")).to_be_enabled()
         page.locator("#restore-file").set_input_files(original)
         expect(page.locator("#notice")).to_contain_text("重複スキップ 4 件")
@@ -244,15 +252,19 @@ def main():
         assert restored == backup
         print("PASS offline gameplay, analysis, exports and restore")
         check_version_isolation(browser, second)
-        print("PASS v0.3 IndexedDB starts independently and leaves legacy data intact")
+        print("PASS v0.4 IndexedDB starts independently and leaves legacy data intact")
 
         small = folder / "small.json"
         small.write_text(json.dumps({"version": "short", "words": [{"text": "練習", "reading": "れんしゅう"}]}))
         page.locator("#deck-mode").select_option("simple")
         page.locator("#deck-file").set_input_files(small)
-        expect(page.locator("#notice")).to_contain_text("300")
+        expect(page.locator("#notice")).to_contain_text("問題集を更新しました")
         go(page, "home")
+        select_question_modes(page, "simple")
+        expect(page.locator("#question-warning")).to_be_visible()
         expect(page.locator("#begin")).to_be_disabled()
+        select_competition(page, "simple")
+        expect(page.locator("#begin")).to_be_enabled()
         go(page, "settings")
         page.locator("#sample").click()
         expect(page.locator("#notice")).to_contain_text("更新しました")
@@ -288,6 +300,17 @@ def main():
         go(page, "keys")
         expect(page.locator("#keyboard .keycell").first).to_be_visible(timeout=60_000)
         analysis_time = time.perf_counter() - t
+        t = time.perf_counter()
+        go(page, "rollover")
+        expect(page.locator("#roll-pairs tbody tr").first).to_be_visible(timeout=60_000)
+        rollover_time = time.perf_counter() - t
+        go(page, "grams")
+        page.locator("#gram-filter").select_option("all")
+        expect(page.locator("#gram-table tbody tr").first).to_be_visible(timeout=60_000)
+        t = time.perf_counter()
+        page.locator("#gram-table [data-occurrences]").first.click()
+        expect(page.locator("#scene-data tbody tr").first).to_be_visible(timeout=60_000)
+        scenes_time = time.perf_counter() - t
         go(page, "history")
         expect(page.locator("#history-count")).to_have_text("1–25 / 162")
         go(page, "home")
@@ -300,6 +323,7 @@ def main():
         print("PASS countdown, input, repeat, rollover linkage, cross-word release, two finishes, Esc, blur, reload, PB and theory")
         print("PASS analysis panels, history CSV, theme, deck bounds, backup validation, duplicate handling, deletion confirmation, byte-equivalent JSON data")
         print(f"PASS bulk {len(second['events']) * len(bulk):,} key events + 160 plays: restore {import_time:.2f}s, aggregate {analysis_time:.2f}s")
+        print(f"PASS bulk rollover {rollover_time:.2f}s and first N-gram occurrence page {scenes_time:.2f}s")
         print(f"PASS accelerated input before bulk {perf['events']} events/{perf['ms']:.2f}ms and {perf2['events']}/{perf2['ms']:.2f}ms")
         print(f"PASS accelerated input after bulk {after_bulk['events']} events/{after_bulk['ms']:.2f}ms")
         browser.close()

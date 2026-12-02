@@ -1,6 +1,6 @@
 import { RomanInput } from './roman'
 import { adjustedTime, internalRate, mean, score, type Adjusted } from './metrics'
-import { GAME_VERSION, ROMAN_VERSION, SCORE_VERSION, TARGET, type FocusMark, type KeyEvent, type KeyInput, type Play, type PracticePlan, type QuestionFilter, type Settings, type WordResult } from './types'
+import { COMPETITION_RULES_VERSION, GAME_VERSION, ROMAN_VERSION, SCORE_VERSION, TARGET, type FocusMark, type KeyEvent, type KeyInput, type Play, type PracticePlan, type QuestionFilter, type RunRules, type Settings, type WordResult } from './types'
 import type { Prompt } from './words'
 
 type Hooks = {
@@ -24,7 +24,10 @@ export class Recorder {
 
   constructor(readonly id: string, readonly date: number, readonly timeOrigin: number,
     readonly settings: Settings, private prompts: Prompt[], private hooks: Hooks, readonly practice: PracticePlan | null = null,
-    readonly questions?: QuestionFilter) {}
+    readonly questions?: QuestionFilter, readonly rules: RunRules = {
+      mode: practice ? 'practice' : 'custom', discipline: null, paceTarget: null, sources: [],
+      goal: practice ? { unit: 'questions', value: practice.count } : { unit: 'keys', value: TARGET }
+    }) {}
 
   get word() { return this.results.at(-1) }
   get heldCount() { return this.held.size }
@@ -44,6 +47,7 @@ export class Recorder {
       k: 0, m: 0, complete: false, rkpm: null, nrkpm: null
     }
     this.input = new RomanInput(prompt.graph, prompt.preferredPath)
+    row.initialDisplay = this.input.display
     this.results.push(row)
     this.hooks.show(prompt, row, this.input)
   }
@@ -67,11 +71,12 @@ export class Recorder {
       && !key.ctrl && !key.alt && !key.meta && !key.composing
     const normalized = printable ? key.key.toLowerCase() : null
     const seq = this.events.length
+    const display = state?.display ?? ''
     const event: KeyEvent = {
       ...key, id: this.id + ':' + seq, sessionId: this.id, seq, type, phase: this.phase,
       wordId: active?.wordId ?? null, order: active?.order ?? null,
       judgment: null, position: state?.path.length ?? null,
-      candidates: state?.candidates ?? [], preferred: state?.display.charAt(state.path.length) || null,
+      candidates: state?.candidates ?? [], preferred: state ? display.charAt(state.path.length) || null : null,
       path: state?.path ?? null, downId: null, input: normalized
     }
     this.events.push(event)
@@ -108,6 +113,8 @@ export class Recorder {
 
     event.judgment = 'correct'
     event.path = state.path
+    event.normalized = state.normalized
+    if (state.display !== display) event.displayTail = state.display.slice(state.path.length)
     const acceptedAt = Math.max(key.time, active.displayAt, active.firstAttemptAt, active.lastCorrectAt ?? 0)
     active.firstCorrectAt ??= acceptedAt
     active.lastCorrectAt = acceptedAt
@@ -124,7 +131,8 @@ export class Recorder {
     this.adjusted.steps += active.n - 1
     this.adjusted.ms += adjustedTime(active) ?? 0
     this.adjusted.misses += active.m
-    if (this.practice ? this.completedWords >= this.practice.count : this.completedN >= TARGET) this.stop('target', acceptedAt)
+    const { goal } = this.rules
+    if ((goal.unit === 'questions' ? this.completedWords : this.completedN) >= goal.value) this.stop('target', acceptedAt)
     else if (this.results.length >= this.prompts.length) this.stop('pool', acceptedAt)
     else this.nextWord()
     return event
@@ -138,7 +146,9 @@ export class Recorder {
     return {
       session: {
         ...score(this.completedN, k, m, elapsed, this.practice ? undefined : this.adjusted),
-        id: this.id, date: this.date, settings: this.settings, mode: this.practice ? 'practice' : 'normal', practice: this.practice,
+        id: this.id, date: this.date, settings: this.settings, mode: this.rules.mode, practice: this.practice,
+        goal: this.rules.goal, discipline: this.rules.discipline, paceTarget: this.rules.paceTarget, sources: this.rules.sources,
+        competitionVersion: this.rules.mode === 'competition' ? COMPETITION_RULES_VERSION : null,
         ...(this.questions ? { questions: this.questions } : {}),
         status: this.reason === 'target' ? 'complete' : 'interrupted', reason: this.reason,
         gameVersion: GAME_VERSION, scoreVersion: this.practice ? null : SCORE_VERSION, romanVersion: ROMAN_VERSION,

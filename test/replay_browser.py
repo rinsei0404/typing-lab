@@ -10,7 +10,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import APP, ROOT, complete_fast, export_backup, go, select_question_modes, start
+from browser import APP, ROOT, complete_fast, export_backup, go, select_competition, select_question_modes, start
 
 
 class StaticHandler(SimpleHTTPRequestHandler):
@@ -49,7 +49,7 @@ def play_until_first_word(page):
         raise AssertionError("The first word did not advance")
     expect(page.locator("#live-words")).to_have_text("1")
     expect(page.locator("#live-score")).not_to_have_text("—")
-    expect(page.locator("#progress-label")).not_to_have_text("0 / 300")
+    expect(page.locator("#progress-label")).to_have_text("1 / 15")
     expect(page.locator("#live-accuracy")).not_to_have_text("100.00%")
     page.keyboard.press("~")
     expect(page.locator("#live-misses")).to_have_text("MISS 2")
@@ -130,7 +130,7 @@ def apply_settings(page):
     go(page, "home")
     start(page)
     expect(page.locator(".live-summary")).to_be_hidden()
-    expect(page.locator("#progress-label")).to_be_hidden()
+    expect(page.locator("#progress-label")).to_be_visible()
     page.keyboard.press("Escape")
     expect(page.locator(".pagehead")).to_contain_text("途中終了 · 保存済み")
 
@@ -138,7 +138,7 @@ def apply_settings(page):
 def check_practice(page, folder):
     def fastest():
         return page.evaluate("""() => new Promise((resolve, reject) => {
-          const open = indexedDB.open('typing-lab-v03', 3);
+          const open = indexedDB.open('typing-lab-v04', 4);
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const db = open.result;
@@ -191,8 +191,9 @@ def check_practice(page, folder):
         "name": "practice-deck.json", "mimeType": "application/json",
         "buffer": br'{"version":"practice","words":[{"text":"shi","reading":"\u3057"}]}',
     })
-    expect(page.locator("#notice")).to_contain_text("問題集を保存しました")
+    expect(page.locator("#notice")).to_contain_text("問題集を更新しました")
     go(page, "practice")
+    select_question_modes(page, "simple")
     page.locator("#practice-targets").fill("shi")
     page.locator("#practice-count").fill("1")
     page.locator("#practice-density").fill("100")
@@ -214,13 +215,13 @@ def check_practice(page, folder):
     expect(page.locator("#analysis-mode")).to_have_value("practice")
     expect(page.locator("#history-count")).to_have_text("1–1 / 1")
     expect(page.locator("#series option[value=score]")).to_have_count(0)
-    page.locator("#analysis-mode").select_option("normal")
+    page.locator("#analysis-mode").select_option("competition")
     normals = sum(p["session"]["status"] == "complete" for p in baseline["plays"])
     expect(page.locator("#history-count")).to_have_text(f"1–{normals} / {normals}")
 
     go(page, "settings")
     exported = export_backup(page, folder / "practice-backup.json")
-    assert [p for p in exported["plays"] if p["session"]["mode"] == "normal"] == baseline["plays"]
+    assert [p for p in exported["plays"] if p["session"]["mode"] == "competition"] == baseline["plays"]
     practiced = next(p for p in exported["plays"] if p["session"]["mode"] == "practice")
     assert all(practiced["session"][key] is None for key in ("score", "anwpm", "priorBest", "theoretical"))
     assert practiced["results"][0]["offeredPath"] == "shi" and practiced["results"][0]["path"] == "si"
@@ -230,7 +231,7 @@ def check_practice(page, folder):
     page.locator("#sample").click()
     expect(page.locator("#notice")).to_contain_text("問題集を更新しました")
     go(page, "keys")
-    page.locator('[data-practice="a"]').click()
+    page.locator('[data-practice="a"]:visible').click()
     expect(page.locator("#prompt")).to_be_visible(timeout=1000)
     expect(page.locator("#live-score")).to_have_count(0)
     page.keyboard.press("Escape")
@@ -251,7 +252,7 @@ def check_question_modes(browser, local, folder):
     page = context.new_page()
     page.goto(local.as_uri())
     expect(page.locator("#begin")).to_be_enabled()
-    expect(page.locator("#question-count")).to_contain_text("400 問")
+    expect(page.locator("#competition-count")).to_contain_text("100 問")
     go(page, "settings")
     page.locator("#countdown").select_option("0")
     page.locator("#settings-save").click()
@@ -262,15 +263,62 @@ def check_question_modes(browser, local, folder):
         expect(page.locator("#prompt")).to_be_visible()
         complete_fast(page)
 
-    modes = ("words", "simple", "short", "long")
-    for mode in modes:
+    modes = {"words": 30, "simple": 15, "short": 10, "long": 2}
+    for mode, count in modes.items():
         go(page, "home")
-        select_question_modes(page, mode)
-        expect(page.locator("#question-count")).to_contain_text("100 問")
-        play()
+        select_competition(page, mode)
+        expect(page.locator("#competition-count")).to_contain_text(f"終了条件 {count} 問")
+        expect(page.locator("#question-controls")).to_have_count(0)
+        if mode != "long":
+            play()
+            continue
+        page.set_viewport_size({"width": 440, "height": 820})
+        page.locator("#pace-enabled").check()
+        page.locator("#pace-target").fill("450")
+        page.locator("#begin").click()
+        expect(page.locator("#play-status")).to_have_text("第 1 問 / 2 問")
+        expect(page.locator("#roman")).to_have_css("white-space", "pre")
+        assert page.locator("#end-play").evaluate("el => el.getBoundingClientRect().bottom <= innerHeight")
+        viewport = page.locator("#roman-viewport")
+        window = viewport.evaluate("(el) => ({ scroll: el.scrollLeft, wide: el.scrollWidth > el.clientWidth })")
+        assert window["wide"] and window["scroll"] == 0, window
+        page.keyboard.press("~")
+        page.evaluate("""() => {
+          window.fixtureKey = () => {
+            const key = document.querySelector('#current').textContent;
+            for (const type of ['keydown', 'keyup'])
+              window.dispatchEvent(new KeyboardEvent(type, {key, code: 'Fixture:' + key, cancelable: true}));
+          };
+          for (let i = 0; i < 80; i++) window.fixtureKey();
+        }""")
+        page.wait_for_function("document.querySelector('#roman-viewport').scrollLeft > 0")
+        before = viewport.evaluate("(el) => el.scrollLeft")
+        page.keyboard.press("~")
+        assert viewport.evaluate("(el) => el.scrollLeft") == before
+        page.set_viewport_size({"width": 570, "height": 820})
+        expect(page.locator("#pace-live")).to_contain_text("正確率込み")
+        page.evaluate("""() => {
+          const word = document.querySelector('#japanese').textContent;
+          for (let i = 0; i < 650 && document.querySelector('#japanese').textContent === word; i++) window.fixtureKey();
+        }""")
+        expect(page.locator("#play-status")).to_have_text("第 2 問 / 2 問")
+        page.wait_for_function("document.querySelector('#roman-viewport').scrollLeft === 0")
+        complete_fast(page)
+        expect(page.locator("#pace-chart")).to_be_visible()
+        expect(page.locator("#pace-result tbody tr")).to_have_count(2)
+        page.locator("#result-replay").click()
+        expect(page.locator("#pb-japanese")).to_be_visible()
+        expect(page.locator("#pb-roman")).to_have_css("white-space", "pre")
+        assert page.locator("#pb-roman-scroll").evaluate("el => el.scrollWidth > el.clientWidth")
+        page.locator("#pb-word-next").click()
+        expect(page.locator("#pb-word-status")).to_have_text("第 2 問 / 2 問")
+        page.locator("#pb-back").click()
+        page.set_viewport_size({"width": 1280, "height": 900})
     go(page, "home")
     select_question_modes(page, "words", "simple")
     expect(page.locator("#question-count")).to_contain_text("200 問")
+    page.locator("#custom-goal").fill("500")
+    page.locator("#pace-enabled").uncheck()
     play()
     go(page, "home")
     page.locator("#question-length").check()
@@ -293,20 +341,49 @@ def check_question_modes(browser, local, folder):
     expect(page.locator("#question-count")).to_contain_text(f"該当 {count} 問")
     play()
 
+    expect(page.locator(".panel").filter(has_text="理論スコア")).to_have_count(0)
     go(page, "history")
-    expect(page.locator("#history-count")).to_have_text("1–6 / 6")
+    page.locator("#analysis-mode").select_option("competition")
+    for mode in modes:
+        page.locator("#history-question-mode").select_option(mode)
+        expect(page.locator("#history-count")).to_have_text("1–1 / 1")
+        expect(page.locator("#filtered-best b").last).not_to_have_text("—")
+    page.locator("#analysis-mode").select_option("custom")
+    expect(page.locator("#history-count")).to_have_text("1–2 / 2")
     page.locator("#history-question-mode").select_option("mixed")
     expect(page.locator("#history-count")).to_have_text("1–1 / 1")
     page.locator("#history-question-mode").select_option("simple")
-    expect(page.locator("#history-count")).to_have_text("1–2 / 2")
+    expect(page.locator("#history-count")).to_have_text("1–1 / 1")
     page.locator("#history-length").select_option("exact")
     expect(page.locator("#history-count")).to_have_text("1–1 / 1")
     expect(page.locator("#history-table")).to_contain_text("単文 / 10〜20文字")
-    expect(page.locator("#filtered-best b")).not_to_have_text("—")
+    expect(page.locator("#filtered-best")).to_have_count(0)
+    go(page, "stability")
+    page.locator("#analysis-mode").select_option("measured")
+    expect(page.locator("#interval-trend")).to_be_visible()
+    page.locator('#analysis-discipline').select_option("long")
+    expect(page.locator("#interval-trend")).to_be_visible()
+    go(page, "grams")
+    page.locator("#analysis-discipline").select_option("all")
+    page.locator("#gram-count").fill("1")
+    page.locator("#gram-extra").check()
+    expect(page.locator("#gram-table").get_by_text("IQR ms")).to_be_visible()
+    page.locator("[data-context]").first.click()
+    expect(page.locator("#gram-context")).to_contain_text("対象区間だけ")
+    go(page, "keys")
+    page.get_by_text("単一キーの時間分布と練習優先度").click()
+    expect(page.get_by_role("columnheader", name="P95 ms")).to_be_visible()
     go(page, "settings")
     data = export_backup(page, folder / "question-modes.json")
     assert [p["session"]["questions"]["modes"] for p in data["plays"]] == [
         *[[mode] for mode in modes], ["words", "simple"], ["simple"]]
+    assert [p["session"]["mode"] for p in data["plays"]] == ["competition"] * 4 + ["custom"] * 2
+    assert [len(p["results"]) for p in data["plays"][:4]] == list(modes.values())
+    assert data["plays"][3]["session"]["paceTarget"] == 450
+    assert data["plays"][3]["session"]["m"] == 2
+    for p in data["plays"][4:]:
+        assert p["session"]["n"] >= 500 > p["session"]["n"] - p["results"][-1]["n"]
+        assert p["session"]["theoretical"] is None and p["session"]["priorBest"] is None
     assert data["plays"][-1]["session"]["questions"]["length"] == {"min": 10, "max": 20}
     for play_data in data["plays"]:
         condition = play_data["session"]["questions"]
@@ -314,7 +391,7 @@ def check_question_modes(browser, local, folder):
         if condition["length"] is not None:
             assert all(10 <= len(word["text"]) <= 20 for word in play_data["words"])
     context.close()
-    print("PASS four decks, mixed selection, displayed length, shortage, score history and condition snapshots")
+    print("PASS four competitions, custom 500-key finish, single-line long prompt, pace, stability, contexts and score isolation")
 
 
 def main():
@@ -332,7 +409,7 @@ def main():
         shutil.copyfile(APP, local)
         page.goto(local.as_uri())
         expect(page.locator("#begin")).to_be_enabled()
-        select_question_modes(page, "simple")
+        select_competition(page, "simple")
         # Three observations support same-bigram history in this isolated fixture.
         for index in range(3):
             if index == 0:
@@ -397,6 +474,7 @@ def main():
             restore(page, archive, len(source["plays"]))
             assert export_backup(page, folder / "hosted-restored.json") == source
             go(page, "history")
+            page.locator("#history-question-mode").select_option("simple")
             page.locator("[data-play]").first.click()
             expect(page.locator(".heat-char").first).to_be_visible()
             assert all(req in (route, "/favicon.ico") for req in StaticHandler.requests), StaticHandler.requests

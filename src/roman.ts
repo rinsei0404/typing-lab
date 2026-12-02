@@ -1,5 +1,5 @@
 type Edge = { keys: string; next: number }
-export type RomanGraph = { edges: Edge[][]; min: number; display: string[] }
+export type RomanGraph = { edges: Edge[][]; min: number; minimum: number[]; display: string[] }
 const table: Record<string, string[]> = {}
 function row(kana: string, spellings: string) {
   Array.from(kana).forEach((char, i) => table[char] = spellings.split(' ')[i].split('/'))
@@ -91,7 +91,7 @@ export function compileRoman(reading: string, preferences: Record<string, string
     display[i] = first.keys + display[first.next]
     minimum[i] = Math.min(...edges[i].map(e => e.keys.length + minimum[e.next]))
   }
-  return { edges, min: minimum[0], display }
+  return { edges, min: minimum[0], minimum, display }
 }
 
 type Cursor = { remaining: string; next: number }
@@ -99,6 +99,7 @@ export class RomanInput {
   private cursors: Cursor[]
   path = ''
   complete = false
+  normalized = 0
   constructor(readonly graph: RomanGraph, private preferredPath?: string) {
     this.cursors = graph.edges[0].map(e => ({ remaining: e.keys, next: e.next }))
   }
@@ -126,6 +127,9 @@ export class RomanInput {
       }
     }
     this.cursors = this.complete ? [] : [...next.values()]
+    let remaining = this.complete ? 0 : Infinity
+    for (const c of this.cursors) remaining = Math.min(remaining, c.remaining.length + this.graph.minimum[c.next])
+    this.normalized = Math.max(this.normalized, this.graph.min - 1 - remaining)
     return true
   }
 }

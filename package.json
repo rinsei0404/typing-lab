@@ -1,6 +1,6 @@
 {
   "name": "typing-lab",
-  "version": "0.3.1",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,11 @@
     "test": "npm run check && npm run build && node --test test/*.test.mjs"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.1",
     "esbuild": "0.25.12",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@supabase/auth-js": "2.120.0"
   }
 }

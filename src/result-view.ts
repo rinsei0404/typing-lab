@@ -29,7 +29,7 @@ const axes = {
 } as const
 type Axis = keyof typeof axes
 
-export function renderReplay(root: HTMLElement, play: Play, report: Replay, settings: Settings) {
+export function renderReplay(root: HTMLElement, play: Play, report: Replay, settings: Settings, openWord: (order: number) => void) {
   const timing = settings.timing ?? timingDefaults
   const { summary } = report
   for (const band of timingBands) root.style.setProperty('--band-' + band, timing.colors[band])
@@ -213,15 +213,19 @@ export function renderReplay(root: HTMLElement, play: Play, report: Replay, sett
       return sign * (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), 'ja')) ||
         a.row.order - b.row.order
     })
-    get('replay-words').innerHTML = table(columns.map(([, label]) => label), sorted.map(w => columns.map(([id, , value, fmt]) => {
+    get('replay-words').innerHTML = table([...columns.map(([, label]) => label), '再生'], sorted.map(w => [...columns.map(([id, , value, fmt]) => {
       const v = value(w)
       const content = esc(fmt ? fmt(v as number | null) : v === null || v === '' ? '—' : v)
       return id === 'path' ? '<span class="numeric">' + content + '</span>' : content
-    })))
+    }), '<button data-replay-word="' + w.row.order + '">リプレイ</button>']))
     get('word-comparison-status').textContent = historyState === 'loading' ? '過去のワード別ベストを集計中…' :
       historyState === 'error' ? '過去のワード別ベストを読み込めませんでした。' : '差は同じワードの過去最高 Score が基準です。'
   }
   sort.onchange = () => { direction.value = sort.value === 'order' ? 'asc' : 'desc'; renderTable() }
+  get('replay-words').onclick = e => {
+    const button = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-replay-word]')
+    if (button) openWord(Number(button.dataset.replayWord))
+  }
   direction.onchange = renderTable
   renderTable()
   renderHeat()

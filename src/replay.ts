@@ -1,5 +1,6 @@
 import { adjustedTime, percentileSorted, ratio, score, stats, type Adjusted } from './metrics'
-import { TARGET, timingBands, timingDefaults, type KeyEvent, type Play, type TimingBand, type TimingScale, type WordResult } from './types'
+import { crossesFocus, observedHold } from './motion'
+import { timingBands, timingDefaults, type KeyEvent, type Play, type PlayMode, type QuestionMode, type TimingBand, type TimingScale, type WordResult } from './types'
 
 export type CompareMode = 'session' | 'past' | 'bigram'
 export type ReplayKey = {
@@ -48,12 +49,13 @@ function groupKeys(play: Play) {
 
 export function replay(play: Play, scale = timingDefaults) {
   const { byWord, releases } = groupKeys(play)
+  const focus = play.session.focus.map(mark => mark.time).sort((a, b) => a - b)
   const timingEnd = play.session.start !== null && play.session.elapsed !== null ? play.session.start + play.session.elapsed : null
   const durations: number[] = []
   const firsts: number[] = []
   let n = 0, k = 0, m = 0
   const adjusted: Adjusted = { steps: 0, ms: 0, misses: 0 }
-  const normal = play.session.mode === 'normal'
+  const normal = play.session.mode !== 'practice'
   const words = play.results.map((row, index) => {
     const word = play.words[index]
     const elapsed = wordElapsed(row)
@@ -84,12 +86,13 @@ export function replay(play: Play, scale = timingDefaults) {
       if (event.input === null) continue
       const release = releases.get(event.id)
       const previousRelease = previous ? releases.get(previous.id) : undefined
-      const interval = previous === null ? null : Math.max(0, event.time - previous.time)
+      const interval = previous === null || event.time < previous.time || crossesFocus(focus, previous.time, event.time) ? null : event.time - previous.time
       if (interval !== null) durations.push(interval)
       keys.push({
         position: event.position ?? keys.length, key: event.input, previous: previous?.input ?? null,
-        interval, hold: release ? Math.max(0, release.time - event.time) : null,
-        rollover: previousRelease ? event.seq < previousRelease.seq : null, misses
+        interval, hold: observedHold(event.time, release?.time, focus),
+        rollover: previous && previousRelease && interval !== null && observedHold(previous.time, previousRelease.time, focus) !== null ?
+          event.time < previousRelease.time : null, misses
       })
       previous = event
       misses = []
@@ -99,7 +102,8 @@ export function replay(play: Play, scale = timingDefaults) {
         interval: null, hold: null, rollover: null, misses })
     }
     return { word, row, keys, elapsed, effective, first, firstCorrect, perWord, cumulative, cumulativeMs, cumulativeMiss: row.complete ? m : null,
-      progress: row.complete ? ratio(n, play.session.status === 'complete' ? play.session.n : TARGET) : null }
+      progress: row.complete ? play.session.goal.unit === 'questions' ? ratio(row.order + 1, play.session.goal.value) :
+        ratio(n, play.session.status === 'complete' ? play.session.n : play.session.goal.value) : null }
   })
   const summary = stats(durations)
   const p95 = percentileSorted(durations.sort((a, b) => a - b), .95)
@@ -136,7 +140,7 @@ const distribution = (values: number[]): Distribution => {
     median: percentileSorted(values, .5) }
 }
 export type CompareRequest = {
-  date: number; scoreVersion: string | null; wordIds: string[]; bigrams: string[]; positions: string[]
+  date: number; mode: PlayMode; discipline: QuestionMode | null; scoreVersion: string | null; wordIds: string[]; bigrams: string[]; positions: string[]
 }
 export function comparisonRequest(play: Play, words: ReplayWord[]): CompareRequest {
   const bigrams = new Set<string>()
@@ -149,7 +153,7 @@ export function comparisonRequest(play: Play, words: ReplayWord[]): CompareReque
       positions.add(positionKey(word.row.wordId, key.position, pair))
     }
   }
-  return { date: play.session.date, scoreVersion: play.session.scoreVersion, wordIds: play.results.map(w => w.wordId),
+  return { date: play.session.date, mode: play.session.mode, discipline: play.session.discipline, scoreVersion: play.session.scoreVersion, wordIds: play.results.map(w => w.wordId),
     bigrams: [...bigrams], positions: [...positions] }
 }
 export function collectComparison(request: CompareRequest) {
@@ -161,7 +165,7 @@ export function collectComparison(request: CompareRequest) {
   let plays = 0
   return {
     add(play: Play) {
-      if (play.session.mode !== 'normal' || play.session.date >= request.date) return
+      if (play.session.mode !== request.mode || play.session.discipline !== request.discipline || play.session.date >= request.date) return
       plays++
       const results = new Map(play.results.map(row => [row.order, row]))
       if (play.session.scoreVersion === request.scoreVersion) {

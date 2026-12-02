@@ -1,4 +1,4 @@
-export const GAME_VERSION = '0.3.1'
+export const GAME_VERSION = '0.6.0'
 export const SCORE_VERSION = '2'
 export const ROMAN_VERSION = '1'
 export const TARGET = 300
@@ -14,10 +14,19 @@ export const timingDefaults: TimingScale = {
   colors: { fast: '#4ab0b0', normal: '#89958d', slow: '#f0b544', slower: '#ed784d', stall: '#d35085' }
 }
 
-export type PlayMode = 'normal' | 'practice'
+export const playModes = ['competition', 'custom', 'practice'] as const
+export type PlayMode = typeof playModes[number]
+export type AnalysisScope = PlayMode | 'measured'
 export const questionModes = ['words', 'simple', 'short', 'long'] as const
 export type QuestionMode = typeof questionModes[number]
+export const competitionCounts: Record<QuestionMode, number> = { words: 30, simple: 15, short: 10, long: 2 }
+export const COMPETITION_RULES_VERSION = '1'
 export type QuestionFilter = { modes: QuestionMode[]; length: { min: number; max: number } | null }
+export type Goal = { unit: 'keys' | 'questions'; value: number }
+export type RunRules = {
+  mode: PlayMode; discipline: QuestionMode | null; goal: Goal; paceTarget: number | null
+  sources: { mode: QuestionMode; version: string; standard: boolean }[]
+}
 export type PracticeStyle = 'focus' | 'combined' | 'applied'
 export type PracticePlan = { targets: string[]; style: PracticeStyle; count: number; density: number }
 export type TapSound = { enabled: boolean; volume: number }
@@ -43,6 +52,11 @@ export type FocusMark = { time: number; type: 'blur' | 'hidden' | 'pagehide' }
 export type Session = Metrics & {
   id: string; date: number; status: 'complete' | 'interrupted'; mode: PlayMode; practice: PracticePlan | null
   questions?: QuestionFilter
+  discipline: QuestionMode | null
+  goal: Goal
+  competitionVersion: string | null
+  sources: RunRules['sources']
+  paceTarget: number | null
   reason: 'target' | 'escape' | 'focus' | 'pool'
   elapsed: number | null; n: number; k: number; m: number
   gameVersion: string; scoreVersion: string | null; romanVersion: string; settings: Settings
@@ -57,6 +71,7 @@ export type WordResult = {
   switchAt: number; displayAt: number; frameBeforePaint: number | null; followingFrame: number | null
   firstAt: number | null; firstAttemptAt: number | null; firstCorrectAt: number | null; lastCorrectAt: number | null
   offeredPath: string | null; path: string; k: number; m: number; complete: boolean
+  initialDisplay?: string
   rkpm: number | null; nrkpm: number | null
 }
 export type KeyInput = {
@@ -70,6 +85,7 @@ export type KeyEvent = KeyInput & {
   judgment: 'correct' | 'miss' | 'control' | 'repeat' | null
   position: number | null; candidates: string[]; preferred: string | null
   path: string | null; downId: string | null; input: string | null
+  displayTail?: string; normalized?: number
 }
 export type Play = { session: Session; words: Word[]; results: WordResult[]; events: KeyEvent[] }
 export type Fastest = { wordId: string; elapsed: number; m: number; sessionId: string; scoreVersion: string }

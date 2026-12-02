@@ -1,8 +1,8 @@
 import { adjustedTime, score } from './metrics'
-import { defaults, SCORE_VERSION, type Play, type PlayMode, type Session, type Settings, type Word, type WordResult, type KeyEvent, type Fastest } from './types'
+import { COMPETITION_RULES_VERSION, defaults, questionModes, SCORE_VERSION, type AnalysisScope, type Play, type QuestionMode, type Session, type Settings, type Word, type WordResult, type KeyEvent, type Fastest } from './types'
 
-export const DB_NAME = 'typing-lab-v03'
-export const DB_VERSION = 3
+export const DB_NAME = 'typing-lab-v04'
+export const DB_VERSION = 4
 const playStores = ['sessions', 'words', 'results', 'events', 'fastest']
 let opened: Promise<IDBDatabase> | undefined
 
@@ -22,7 +22,7 @@ function createSchema(db: IDBDatabase) {
   const sessions = db.createObjectStore('sessions', { keyPath: 'id' })
   sessions.createIndex('date', 'date')
   sessions.createIndex('modeDate', ['mode', 'date'])
-  sessions.createIndex('best', ['mode', 'status', 'scoreVersion', 'score'])
+  sessions.createIndex('best', ['discipline', 'competitionVersion', 'status', 'scoreVersion', 'score'])
   db.createObjectStore('words', { keyPath: 'id' })
   db.createObjectStore('results', { keyPath: ['sessionId', 'order'] }).createIndex('session', 'sessionId')
   db.createObjectStore('events', { keyPath: ['sessionId', 'seq'] }).createIndex('session', 'sessionId')
@@ -61,18 +61,19 @@ export function fastestFor(w: WordResult, scoreVersion: string): Fastest | null 
 export function better(a: Fastest, b?: Fastest) {
   return !b || a.elapsed < b.elapsed || (a.elapsed === b.elapsed && a.m < b.m)
 }
-export async function topScore(store: IDBObjectStore, version = SCORE_VERSION) {
-  const range = IDBKeyRange.bound(['normal', 'complete', version, 0], ['normal', 'complete', version, Number.MAX_VALUE])
+export async function topScore(store: IDBObjectStore, discipline: QuestionMode, version = SCORE_VERSION) {
+  const prefix = [discipline, COMPETITION_RULES_VERSION, 'complete', version]
+  const range = IDBKeyRange.bound([...prefix, 0], [...prefix, Number.MAX_VALUE])
   const cursor = await request(store.index('best').openCursor(range, 'prev'))
   return (cursor?.value as Session | undefined)?.score ?? null
 }
 async function persist(tx: IDBTransaction, play: Play, calculate: boolean) {
   const session = { ...play.session }
   const fastest = tx.objectStore('fastest')
-  const version = session.mode === 'normal' ? session.scoreVersion : null
+  const version = session.mode === 'competition' && session.discipline ? session.scoreVersion : null
   const prior = version ? await Promise.all(play.results.map(w => request<Fastest | undefined>(fastest.get([version, w.wordId])))) : []
   if (calculate && version) {
-    session.priorBest = await topScore(tx.objectStore('sessions'), version)
+    session.priorBest = await topScore(tx.objectStore('sessions'), session.discipline!, version)
     if (session.status === 'complete') {
       let elapsed = 0
       let miss = 0
@@ -107,19 +108,45 @@ export async function savePlay(play: Play) {
   const [session] = await Promise.all([saved, done])
   return session
 }
-function selectSessions(store: IDBObjectStore, from: number, to: number, mode?: PlayMode) {
-  return mode ? store.index('modeDate').getAll(IDBKeyRange.bound([mode, from], [mode, to])) :
+function selectSessions(store: IDBObjectStore, from: number, to: number, mode?: AnalysisScope) {
+  return mode && mode !== 'measured' ? store.index('modeDate').getAll(IDBKeyRange.bound([mode, from], [mode, to])) :
     store.index('date').getAll(IDBKeyRange.bound(from, to))
 }
-export async function sessionsIn(from = 0, to = Number.MAX_SAFE_INTEGER, mode?: PlayMode) {
+export async function sessionsIn(from = 0, to = Number.MAX_SAFE_INTEGER, mode?: AnalysisScope) {
   const db = await openDB()
-  return request<Session[]>(selectSessions(db.transaction('sessions').objectStore('sessions'), from, to, mode))
+  const sessions = await request<Session[]>(selectSessions(db.transaction('sessions').objectStore('sessions'), from, to, mode))
+  return mode === 'measured' ? sessions.filter(s => s.mode !== 'practice') : sessions
 }
 const readStores = ['words', 'results', 'events']
 
 export async function getPlay(session: Session) {
   const db = await openDB()
   return readPlay(db.transaction(readStores), session)
+}
+
+export async function getSession(id: string) {
+  const db = await openDB()
+  return request<Session | undefined>(db.transaction('sessions').objectStore('sessions').get(id))
+}
+
+export async function localCloudPage(offset: number) {
+  const db = await openDB()
+  const store = db.transaction('sessions').objectStore('sessions')
+  const result = new Promise<Session[]>((resolve, reject) => {
+    const pages: Session[] = []
+    const rows = store.index('date').openCursor(null, 'prev')
+    let skip = offset
+    rows.onerror = () => reject(rows.error)
+    rows.onsuccess = () => {
+      const row = rows.result
+      if (!row || pages.length === 25) { resolve(pages); return }
+      if (skip) { row.advance(skip); skip = 0; return }
+      pages.push(row.value)
+      row.continue()
+    }
+  })
+  const [rows, total] = await Promise.all([result, request(store.count())])
+  return { rows, total }
 }
 
 async function readPlay(tx: IDBTransaction, session: Session) {
@@ -130,11 +157,12 @@ async function readPlay(tx: IDBTransaction, session: Session) {
   const words = await Promise.all(results.map(r => request<Word>(tx.objectStore('words').get(r.wordId))))
   return { session, results, events, words }
 }
-export async function visitPlays(from: number, to: number, visit: (p: Play, index: number) => void, mode?: PlayMode) {
+export async function visitPlays(from: number, to: number, visit: (p: Play, index: number) => void, mode?: AnalysisScope) {
   const db = await openDB()
   const tx = db.transaction(['sessions', ...readStores])
   const sessions = await request<Session[]>(selectSessions(tx.objectStore('sessions'), from, to, mode))
-  for (const [i, session] of sessions.entries()) visit(await readPlay(tx, session), i)
+  for (const [i, session] of sessions.entries()) if (mode !== 'measured' || session.mode !== 'practice')
+    visit(await readPlay(tx, session), i)
 }
 export async function clearRecords() {
   const db = await openDB()
@@ -175,5 +203,7 @@ export async function restorePlays(plays: Play[]) {
 
 export async function personalBest() {
   const db = await openDB()
-  return topScore(db.transaction('sessions').objectStore('sessions'))
+  const store = db.transaction('sessions').objectStore('sessions')
+  return Object.fromEntries(await Promise.all(questionModes.map(async mode => [mode, await topScore(store, mode)]))) as
+    Record<QuestionMode, number | null>
 }
