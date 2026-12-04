@@ -2,10 +2,14 @@ import type { Analysis, ContextReport } from './analysis'
 import type { StabilityReport } from './stability'
 import { renderContext, renderStability } from './stability-view'
 import { BACKUP_FORMAT, BACKUP_VERSION, csv } from './backup'
-import { clearRecords, getPlay, getSession, localCloudPage, openDB, personalBest, pref, savePlay, savePref, sessionsIn, settingsFromDB } from './db'
+import { currentOwner, useOwner, saveDraft, recoverDrafts, deleteLocal, clearRecords, getPlay, getSession, localCloudPage, openDB, personalBest, pref, savePlay, savePref, sessionsIn, settingsFromDB } from './db'
 import { getCloudAuth, takeEmailLink } from './cloud-auth'
 import { renderAccount } from './cloud-view'
-import type { CloudPrepared } from './cloud-format'
+import { cloudId, type CloudPrepared } from './cloud-format'
+import { createSync } from './sync'
+import { renderSyncPanel } from './sync-view'
+import { syncMeta, syncOptions, syncSnapshot } from './sync-store'
+import type { Owner } from './sync-types'
 import { score, stats } from './metrics'
 import { comparisonRequest, replay, validTiming, type Comparison } from './replay'
 import { bandTitles, renderReplay } from './result-view'
@@ -19,11 +23,12 @@ import { renderPlayback, type PlaybackPosition } from './playback-view'
 import { playModeLabels, renderRollover, setupOccurrences } from './research-view'
 import { renderResultSpeed } from './speed-view'
 import type { RolloverReport } from './motion'
+import type { CompletionReport } from './completion'
 import type { Occurrences, WordScene } from './occurrences'
 import { bindQuestions, describeQuestions, questionControls, questionWarning, showQuestionAvailability } from './question-view'
 import type { PracticeReport, WeaknessReport } from './practice-report'
 import { preferenceOptions } from './roman'
-import { competitionCounts, defaults, questionModes, SCORE_VERSION, TARGET, timingBands, timingDefaults, type AnalysisScope, type KeyInput, type Play, type PracticePlan,
+import { competitionCounts, defaults, questionModes, SCORE_VERSION, TARGET, timingBands, timingDefaults, type AnalysisScope, type PlayStatus, type KeyInput, type Play, type PracticePlan,
   type QuestionFilter, type QuestionMode, type RunRules, type Session, type Settings, type TimingScale } from './types'
 import { defaultDecks, defaultQuestions, filterDeck, modeLabels, prepareDeck, prepareDecks, randomSet, validQuestions, type Prompt } from './words'
 import { chart, download, el, empty, esc, head, keyboard, labelKey, matrix, metric, num, options, percent, series, table, unit,
@@ -33,7 +38,7 @@ import type { Job } from './worker'
 declare const __WORKER_SOURCE__: string
 const screen = el('screen')
 const nav = document.querySelector('nav')!
-type Page = 'home' | 'practice' | 'play' | 'result' | 'history' | 'keys' | 'grams' | 'words' | 'stability' | 'rollover' | 'settings' | 'playback' | 'account'
+type Page = 'home' | 'practice' | 'play' | 'result' | 'history' | 'keys' | 'grams' | 'words' | 'stability' | 'rollover' | 'settings' | 'playback' | 'account' | 'completion'
 let page: Page = 'home'
 let emailLink = takeEmailLink()
 let settings: Settings = structuredClone(defaults)
@@ -73,6 +78,16 @@ let dateTo = ''
 let gramFilter: 'all' | 'clean' | 'missed' = 'all'
 let cache: { key: string; data: Analysis } | null = null
 let resultSaved = false
+let recordOwner: Owner = null
+let autoAtStart = Promise.resolve(false)
+let analysisStatus: PlayStatus = 'all'
+let cloudMissing: number | null = null
+const startupAuth = getCloudAuth()
+const engine = startupAuth ? createSync(startupAuth, {
+  prepare: (id,owner,signal) => runJob<CloudPrepared>({type:'cloud-prepare',id,owner},false,signal),
+  decode: (id,metadata,file,signal) => runJob<Play>({type:'cloud-decode',id,metadata,file},false,signal),
+  changed: (owner,history) => { void refreshAccount(owner,history).catch(e=>notify(message(e))) }
+}) : undefined
 const storageState = () => ready ? '保存先 利用可能' : '保存先を確認中'
 const isLocked = () => !!recorder || pendingSave || dataBusy
 const themeMedia = matchMedia('(prefers-color-scheme: dark)')
@@ -87,7 +102,8 @@ function theme() {
   document.documentElement.dataset.theme = settings.theme === 'system' ? (themeMedia.matches ? 'dark' : 'light') : settings.theme
 }
 themeMedia.addEventListener('change', theme)
-function runJob<T>(job: Job, cancellable = false): Promise<T> {
+function runJob<T>(job: Job, cancellable = false, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) return Promise.reject(signal.reason)
   const url = URL.createObjectURL(new Blob([__WORKER_SOURCE__], { type: 'text/javascript' }))
   return new Promise<T>((resolve, reject) => {
     let worker: Worker
@@ -96,16 +112,18 @@ function runJob<T>(job: Job, cancellable = false): Promise<T> {
       worker.terminate()
       URL.revokeObjectURL(url)
       background.delete(cancel)
+      signal?.removeEventListener('abort',cancel)
     }
     const cancel = () => { finish(); reject(new Error('集計を切り替えました。')) }
     if (cancellable) background.add(cancel)
+    signal?.addEventListener('abort',cancel,{once:true})
     worker.onmessage = ({ data }) => {
       finish()
       if ('error' in data) reject(new Error(data.error))
       else resolve(data.result)
     }
     worker.onerror = (error) => { finish(); reject(new Error(error.message || '分析処理を起動できませんでした。')) }
-    worker.postMessage(job)
+    worker.postMessage({ ...job, owner:job.owner === undefined ? currentOwner() : job.owner, status:job.status ?? analysisStatus })
   })
 }
 function enter(next: Page) {
@@ -128,6 +146,7 @@ function enter(next: Page) {
   else if (next === 'keys' || next === 'grams' || next === 'words' || next === 'stability' || next === 'rollover') analysisScreen(next)
   else if (next === 'settings') settingsScreen()
   else if (next === 'account') accountScreen()
+  else if (next === 'completion') completionScreen()
   else if (next === 'result') resultScreen()
 }
 async function openPlayback(record: Play | string, position: PlaybackPosition = {}, cloudOwner?: string) {
@@ -154,15 +173,19 @@ async function openPlayback(record: Play | string, position: PlaybackPosition = 
   }
 }
 function accountScreen() {
-  screen.innerHTML = head('アカウントとクラウド保存', 'アカウントなしでプレーと端末内の保存を利用できます。') + '<div id="cloud-panel"></div>'
-  disposeReplay = renderAccount(el('cloud-panel'), getCloudAuth(), emailLink, {
-    home: () => enter('home'), local: localCloudPage,
-    prepare: id => runJob<CloudPrepared>({ type: 'cloud-prepare', id }, true),
+  screen.innerHTML = head('アカウントとクラウド保存', '端末の履歴はゲスト用とログインアカウント別に保存します。') + '<div id="sync-panel"></div><div id="cloud-panel"></div>'
+  const closeAccount = renderAccount(el('cloud-panel'), startupAuth, emailLink, {
+    home: () => enter('home'), local: offset => localCloudPage(offset,null),
+    prepare: id => runJob<CloudPrepared>({ type: 'cloud-prepare', id,owner:null }, true),
+    consent: (id,value) => engine?.recordConsent(id,value),
+    sync: () => engine?.wake(true),
     decode: (id, metadata, file) => runJob<Play>({ type: 'cloud-decode', id, metadata, file }, true),
     replay: (record, account) => void openPlayback(record, {}, account),
     export: record => download('typing-lab-cloud-backup.json', JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION,
       plays: [record] }), 'application/json')
   })
+  const closeSync = startupAuth && engine ? renderSyncPanel(el('sync-panel'), startupAuth, engine) : undefined
+  disposeReplay = () => { closeAccount(); closeSync?.() }
   emailLink = undefined
 }
 document.querySelector('.top')!.addEventListener('click', (event) => {
@@ -330,6 +353,10 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
     mode, version: source.find(p => p.word.questionMode === mode)!.word.version,
     standard: Boolean(discipline) || JSON.stringify(rawDecks[mode]) === JSON.stringify(defaultDecks[mode])
   })) }
+  const owner = currentOwner()
+  const auto = owner ? Promise.all([syncMeta(owner),syncOptions(owner)])
+    .then(([meta,options])=>meta.consent && options.autoSave,()=>false) : Promise.resolve(false)
+  engine?.setPlaying(true)
   if (settings.correctSound.enabled || settings.missSound.enabled) void enableAudio()
   enter('play')
   nav.inert = true
@@ -404,6 +431,23 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
     }
   }, practice, structuredClone(filter), rules)
   recorder = currentRecorder
+  let unlockDraft: () => void = () => {}
+  let draftClosed = false, draftCount = 0, draftWriting = false, idle: number | undefined
+  if (navigator.locks) void navigator.locks.request('typing-lab:draft:' + currentRecorder.id, () => {
+    if (draftClosed) return
+    return new Promise<void>(resolve => { unlockDraft = resolve })
+  })
+  function snapshot() {
+    if (draftClosed || draftWriting || currentRecorder.phase !== 'play' || draftCount === currentRecorder.events.length ||
+        !currentRecorder.results.some(row => row.firstAttemptAt !== null)) return
+    const at = performance.now(), count = currentRecorder.events.length
+    draftWriting = true
+    void saveDraft(owner,currentRecorder.finish(at),draftCount).then(() => { draftCount=count },() => {}).finally(() => { draftWriting=false })
+  }
+  const checkpointTimer = setInterval(() => {
+    if (typeof requestIdleCallback === 'function') { if (idle !== undefined) cancelIdleCallback(idle); idle = requestIdleCallback(snapshot) }
+    else snapshot()
+  },4000)
   const track = attachTypingTrack(currentRecorder, el('roman-viewport'), roman, current, el('input-progress'),
     target === null ? null : el('pace-marker'), target === null ? null : el('pace-live'))
   if (showLive) {
@@ -453,9 +497,16 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
     document.removeEventListener('visibilitychange', hidden)
     nav.inert = false
     recorder = null
+    draftClosed = true
+    clearInterval(checkpointTimer)
+    if (idle !== undefined) cancelIdleCallback(idle)
     play = currentRecorder.finish()
+    if (play.session.k + play.session.m === 0) {
+      unlockDraft(); engine?.setPlaying(false); play = null; enter('home'); notify('有効な入力試行がないため記録しませんでした。'); return
+    }
+    recordOwner = owner; autoAtStart = auto
     resultSaved = false
-    void saveResult()
+    void saveResult().finally(unlockDraft)
   }
   function finish(force = false) {
     if (!finishing) {
@@ -557,9 +608,10 @@ window.addEventListener('blur', () => { ignoreStartSpace = false })
 async function saveResult() {
   if (!play || pendingSave) return
   pendingSave = true
-  enter('result')
+  if (recordOwner === currentOwner()) enter('result')
   try {
-    play.session = await savePlay(play)
+    play.session = await savePlay(play,recordOwner,await autoAtStart)
+    if (recordOwner !== currentOwner()) return
     resultSaved = true
     cache = null
     const { discipline, status, score: value } = play.session
@@ -568,7 +620,9 @@ async function saveResult() {
     notify('保存できませんでした。' + message(error))
   } finally {
     pendingSave = false
-    if (page === 'result') resultScreen()
+    engine?.setPlaying(false)
+    if (recordOwner !== currentOwner()) { play=null; enter('home') }
+    else if (page === 'result') resultScreen()
   }
 }
 function resultScreen() {
@@ -577,11 +631,12 @@ function resultScreen() {
   const s = shown.session
   const reasons = { target: '完走', escape: '途中終了', focus: 'フォーカス喪失で中断', pool: '問題不足で中断' }
   const delta = s.status === 'complete' && s.score !== null && s.priorBest !== null ? s.score - s.priorBest : null
+  const cut = s.status === 'interrupted' ? interruptSummary(shown) : ''
   const running = pendingSave ? '保存中…' : resultSaved ? '保存済み' : '未保存'
   if (s.practice) {
     screen.innerHTML = head('練習結果', practiceLabels[s.practice.style] + ' · ' + reasons[s.reason] + ' · ' + running) +
       '<p class="hint">' + esc(describeQuestions(s.questions)) + '</p>' +
-      '<div id="practice-details">' + empty(pendingSave ? '練習記録を保存中…' : '練習記録を分析中…') + '</div>' + resultSpeed() + resultControls()
+      cut + resultCloudLine() + '<div id="practice-details">' + empty(pendingSave ? '練習記録を保存中…' : '練習記録を分析中…') + '</div>' + resultSpeed() + resultControls()
     bindResultControls(shown)
     if (pendingSave) return
     const token = generation
@@ -597,7 +652,7 @@ function resultScreen() {
     <p class="hint">${s.discipline ? '競技 · ' + modeLabels[s.discipline] : 'カスタム'} · ${esc(describeQuestions(s.questions))}
       · 終了条件 ${s.goal.value}${s.goal.unit === 'questions' ? '問' : '打鍵'}</p>
     <div class="metrics">
-      ${metric(s.discipline ? 'Score' : '参考 Score', num(s.score), true)}${metric('ANWPM', num(s.anwpm))}${metric('NWPM', num(s.nwpm))}${metric('WPM', num(s.wpm))}
+      ${metric(s.discipline && s.status === 'complete' ? 'Score' : '参考 Score', num(s.score), true)}${metric('ANWPM', num(s.anwpm))}${metric('NWPM', num(s.nwpm))}${metric('WPM', num(s.wpm))}
       ${metric('Accuracy', percent(s.accuracy))}${metric('NAccuracy', percent(s.nAccuracy))}
       ${s.discipline ? metric('種目自己ベストとの差', delta === null ? '—' : (delta > 0 ? '+' : '') + num(delta)) : ''}
     </div>
@@ -610,7 +665,7 @@ function resultScreen() {
     </div>
     ${s.discipline ? '<section class="panel"><h2>理論スコア　<span class="numeric">' + num(s.theoretical) +
       '</span></h2><p class="hint">' + (s.status === 'complete' ? context : '完走したプレーで算出します。') + '</p></section>' : ''}
-    <div id="pace-result"></div>
+    ${cut}${resultCloudLine()}<div id="pace-result"></div>
     ${resultSpeed()}
     <details class="panel" id="result-stability"><summary>打鍵安定性の詳細</summary><div id="result-stability-data"></div></details>
     <div id="replay-detail"></div>
@@ -648,6 +703,21 @@ function resultScreen() {
     }, () => {})
   }
   bindResultControls(shown)
+}
+function resultCloudLine() {
+  if (!currentOwner()) return ''
+  queueMicrotask(()=>{ if (play) void showResultCloud(play).catch(()=>{}) })
+  return '<p id="result-cloud-state" class="hint" aria-live="polite"></p>'
+}
+async function showResultCloud(record: Play, value?: Awaited<ReturnType<typeof syncSnapshot>>) {
+  const owner=currentOwner(), token=generation
+  if (!owner || !el('result-cloud-state')) return
+  const [info,id]=await Promise.all([value??syncSnapshot(owner),cloudId(record.session.id)])
+  if (owner!==currentOwner() || token!==generation || record!==play || !el('result-cloud-state')) return
+  const job=info.queue.find(row=>row.id===id), remote=info.catalog.find(row=>row.id===id)
+  const labels={queued:'クラウド保存待ち',uploading:'クラウド保存中',saved:'クラウド保存完了',retry:'再試行待ち',failed:'クラウド保存失敗',deleting:'クラウド削除処理中',cancelled:'端末に保存'}
+  el('result-cloud-state').textContent = remote?.state==='deleted' ? '端末に保存（クラウドから削除済み）' :
+    job?.action==='upload' ? labels[job.state]+(job.error?' · '+job.error:'') : remote?.state==='ready' ? 'クラウド保存完了' : resultSaved ? '端末に保存' : ''
 }
 function resultSpeed() {
   return '<details class="panel" id="result-speed"><summary>局所速度と停滞</summary><div id="result-speed-data"></div></details>'
@@ -735,7 +805,7 @@ function historyScreen() {
   const scored = scope !== 'practice'
   const scoreLabel = official ? 'Score' : '参考 Score'
   screen.innerHTML = head('プレー履歴', '期間と出題条件を選んで成績を比較できます。条件の違いはスコアに影響します。') +
-    '<section class="panel">' + dateControls(true) + `<div class="controls">
+    coverage() + '<section class="panel">' + dateControls(true) + `<div class="controls">
       <label>出題モード<select id="history-question-mode">${official ? options(Object.entries(modeLabels), historyDiscipline) : options([['all', 'すべて'],
         ...questionModes.map(mode => [mode, modeLabels[mode] + 'のみ'] as [string, string]),
         ['mixed', '複数モード'], ['legacy', '旧記録']], historyQuestionMode)}</select></label>
@@ -804,21 +874,22 @@ function historyScreen() {
       const include = el<HTMLInputElement>('include-aborted')
       const get = () => sessions.filter(s => include.checked || s.status === 'complete')
       const canvas = el<HTMLCanvasElement>('chart')
-      const redraw = () => chart(canvas, get(), select.value as Series)
+      const statRows = () => get().filter(s => !['score','theoretical'].includes(select.value) || s.status === 'complete')
+      const redraw = () => chart(canvas, statRows(), select.value as Series)
       const render = () => {
         const key = select.value as Series
         const factor = series[key][1]
         const filtered = get()
-        const stat = stats(filtered.map(s => s[key] === null ? null : s[key]! * factor))
+        const stat = stats(statRows().map(s => s[key] === null ? null : s[key]! * factor))
         el('stats').innerHTML = metric('平均', num(stat.avg)) + metric('中央値', num(stat.median)) +
           metric('最大', num(stat.max)) + metric('標準偏差', num(stat.sd)) + metric('計測数', String(stat.count))
         canvas.hidden = !stat.count
         if (stat.count) redraw()
         const reversed = [...filtered].reverse()
         el('history-table').innerHTML = table(['日時', '出題条件', '状態', ...(scored ? [scoreLabel] : ['練習対象']), key === 'score' ? scoreLabel : series[key][0], '詳細'], reversed.slice(cursor, cursor + 25).map(s =>
-          [esc(fullDate(s.date)), esc(describeQuestions(s.questions)), s.status === 'complete' ? '完走' : '中断', scored ? num(s.score) : esc(s.practice?.targets.map(targetLabel).join(' / ')),
-            num(s[key] === null ? null : s[key]! * factor),
-            '<button data-play="' + esc(s.id) + '">表示</button> <button data-playback="' + esc(s.id) + '">リプレイ</button>']))
+          [esc(fullDate(s.date)), esc(describeQuestions(s.questions)), s.status === 'complete' ? '完走' : '途中終了', scored ? (s.status === 'complete' ? num(s.score) : '参考 ' + num(s.score)) : esc(s.practice?.targets.map(targetLabel).join(' / ')),
+            num(s[key] === null || (key === 'score' || key === 'theoretical') && s.status !== 'complete' ? null : s[key]! * factor),
+            '<button data-play="' + esc(s.id) + '">表示</button> <button data-playback="' + esc(s.id) + '">リプレイ</button> <button data-local-delete="' + esc(s.id) + '">端末から削除</button>']))
         el('history-count').textContent = reversed.length ? (cursor + 1) + '–' + Math.min(cursor + 25, reversed.length) + ' / ' + reversed.length : '0 件'
         el<HTMLButtonElement>('history-back').disabled = cursor === 0
         el<HTMLButtonElement>('history-next').disabled = cursor + 25 >= reversed.length
@@ -830,13 +901,25 @@ function historyScreen() {
       el('csv-history').onclick = () => download('sessions.csv', csv(get().map(s => ({
         id: s.id, date: new Date(s.date).toISOString(), mode: s.mode, status: s.status, elapsed_ms: s.elapsed, n: s.n, k: s.k, m: s.m,
         question_modes: s.questions?.modes.join('/'), length_min: s.questions?.length?.min, length_max: s.questions?.length?.max,
-        ...(scored ? { score: s.score, anwpm: s.anwpm, theoretical: s.theoretical, score_version: s.scoreVersion,
+        ...(scored ? { score: s.status === 'complete' ? s.score : null, reference_score: s.status === 'interrupted' ? s.score : null,
+          anwpm: s.anwpm, theoretical: s.status === 'complete' ? s.theoretical : null, score_version: s.scoreVersion,
           goal_unit: s.goal.unit, goal_value: s.goal.value, competition_mode: s.discipline, pace_target: s.paceTarget } :
           { targets: s.practice?.targets.join(' / '), style: s.practice?.style }),
         nwpm: s.nwpm, wpm: s.wpm, accuracy: s.accuracy, nAccuracy: s.nAccuracy,
         rkpm: s.rkpm, nrkpm: s.nrkpm, initial_ms: s.initial, first_correct_ms: s.firstCorrect
       }))))
       el('history-table').onclick = async e => {
+        const remove=(e.target as HTMLElement).closest<HTMLButtonElement>('[data-local-delete]')
+        if (remove && confirm('この端末の記録を削除します。クラウドの記録は残ります。')) {
+          try {
+            const owner=currentOwner()
+            await deleteLocal(remove.dataset.localDelete!,owner)
+            if (owner!==currentOwner()) return
+            if (owner) engine?.localChanged(owner)
+            best=await personalBest(owner); cache=null; enter('history')
+          } catch(error){notify(message(error))}
+          return
+        }
         const view = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-playback]')
         if (view) { void openPlayback(view.dataset.playback!); return }
         const button = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-play]')
@@ -856,6 +939,51 @@ function historyScreen() {
   })()
 }
 
+function completionScreen() {
+  const token = generation
+  screen.innerHTML = head('完走・途中終了', '有効な入力試行があったプレーを比較します。途中終了の理由や実力をこの集計から推定することはできません。') +
+    '<section class="panel">' + dateControls() + '<label>出題種目<select id="completion-discipline">' +
+    options([['all','種目横断'],...Object.entries(modeLabels)],analysisDiscipline) + '</select></label>' +
+    coverage() + '<div id="completion-data"></div></section>'
+  dates(()=>enter('completion'))
+  const select=el<HTMLSelectElement>('completion-discipline')
+  select.onchange=()=>{ analysisDiscipline=select.value as typeof analysisDiscipline; enter('completion') }
+  const data=el('completion-data')
+  data.innerHTML=empty('集計中…')
+  const [from,to]=bounds()
+  void runJob<CompletionReport>({type:'completion',from,to,mode:analysisMode,discipline:analysisDiscipline},true).then(report=>{
+    if (token!==generation) return
+    const {complete,interrupted,daily,examples,modes}=report
+    const total=complete.plays+interrupted.plays
+    if (!total) { data.innerHTML=empty(); return }
+    const row=(label:string,cohort:typeof complete)=>[
+      label,cohort.plays,cohort.attempts,num(cohort.delays.median),cohort.delays.count,num(cohort.iki.median),
+      num(cohort.iki.p90),num(cohort.iki.p95),cohort.iki.count,percent(cohort.missRate),percent(cohort.stalls.rate),
+      percent(cohort.roll),cohort.flight
+    ]
+    data.innerHTML='<div class="metrics">'+metric('完走率',percent(complete.plays/total))+
+      metric('途中終了率',percent(interrupted.plays/total))+metric('試行のあるプレー',String(total))+'</div>'+
+      '<p class="hint">打鍵間隔は同じ問題内の観測区間。停滞は500 ms超。P90は10区間、P95は20区間から表示します。</p>'+
+      table(['区分','プレー','打鍵試行','初打鍵の中央値 (ms)','初打鍵の標本','IKI中央値 (ms)','P90','P95','IKIの標本',
+        'ミス率','停滞率','ロールオーバー率','対応区間'],[row('完走',complete),row('途中終了',interrupted)])+
+      '<h3>モード別の完走率</h3>'+table(['モード','完走','途中終了','完走率','途中終了率'],modes.map(row=>
+        [playModeLabels[row.mode],row.complete,row.interrupted,percent(row.rate),percent(row.interrupted/(row.complete+row.interrupted))]))+
+      '<h3>日ごとの完走率</h3>'+table(['日付','完走','途中終了','完走率'],daily.slice(-60).map(day=>
+        [esc(day.date),day.complete,day.interrupted,percent(day.rate)]))+
+      '<h3>最近の途中終了</h3><p class="hint">直近50件。中断した問題内の直前5つの正打鍵間隔と、直前6回までの入力試行を使います。</p>'+
+      table(['日時','問題','入力済み','問題内の正規化進捗','中断時のローマ字表示','目標進捗','完了問題','直前の平均IKI (ms)','区間数','直前のミス率','停滞','理由','再生'],examples.map(example=>
+        [esc(fullDate(example.date)),(example.order===null?'':(example.order+1)+'問目 · ')+esc(example.word),esc(example.path),
+          unit(example.normalized,' 打鍵'),esc(example.display??'—'),esc(example.goal)+' ('+percent(example.progress)+')',example.completed,
+          num(example.iKi),example.intervals,percent(example.missRate)+' ('+example.misses+'/'+example.attempts+')',example.stall?'あり':'—',
+          ({explicit:'操作',escape:'操作',focus:'フォーカス喪失',pagehide:'離脱',recovered:'復旧',pool:'問題不足',target:'目標'})[example.kind],
+          '<button data-completion-play="'+esc(example.id)+'">再生</button>']))
+    data.onclick=event=>{
+      const button=(event.target as HTMLElement).closest<HTMLButtonElement>('[data-completion-play]')
+      if (button) void openPlayback(button.dataset.completionPlay!)
+    }
+  },error=>{if(token===generation)data.innerHTML=empty(message(error))})
+}
+
 type AnalysisPage = 'keys' | 'grams' | 'words' | 'stability' | 'rollover'
 const analysisTitles: Record<AnalysisPage, [string, string]> = {
   keys: ['キー分析', '押下時間・流入／流出間隔・ロールオーバーをキーごとに確認します。'],
@@ -870,8 +998,9 @@ function analysisScreen(kind: AnalysisPage) {
     `<div class="controls"><label>出題種目<select id="analysis-discipline">${options([['all', '種目横断'],
       ...Object.entries(modeLabels)], analysisDiscipline)}</select></label></div>` +
     (kind === 'grams' ? `<div class="controls"><label>区間のミス<select id="gram-filter">${options([['all', '全区間'], ['clean', 'ミスなし'], ['missed', 'ミスあり']], gramFilter)}</select></label></div>` : '') +
-    '<div id="analysis-data"></div></section>'
+    analysisFilter() + coverage() + '<div id="analysis-data"></div></section>'
   dates(() => enter(kind))
+  el<HTMLSelectElement>('analysis-status').onchange = event => { analysisStatus=(event.currentTarget as HTMLSelectElement).value as PlayStatus; enter(kind) }
   el<HTMLSelectElement>('analysis-discipline').onchange = event => {
     analysisDiscipline = (event.currentTarget as HTMLSelectElement).value as typeof analysisDiscipline
     enter(kind)
@@ -895,7 +1024,7 @@ function analysisScreen(kind: AnalysisPage) {
         if (token === generation) disposeReplay = renderStability(container, data)
         return
       }
-      const key = [from, to, filter, mode, analysisDiscipline].join('/')
+      const key = [from,to,filter,mode,analysisDiscipline,analysisStatus,currentOwner()].join('/')
       const data = cache?.key === key ? cache.data : await runJob<Analysis>({ type: 'analysis', from, to, filter, mode, discipline: analysisDiscipline }, true)
       if (token !== generation) return
       cache = { key, data }
@@ -1183,6 +1312,7 @@ function settingsScreen() {
           <div class="stripe"><button id="backup">全生データ JSON</button><button id="restore">バックアップから復元</button>
             <button class="danger" id="delete">全プレー記録を削除</button></div>
           <input id="restore-file" type="file" accept=".json,application/json" hidden>
+          <p id="restore-progress" class="hint" role="status" hidden>バックアップを復元しています…</p>
           <p class="hint">v0.4 の保存データをそのまま使えます。v0.4 と v0.5 のバックアップ（形式 v3）を復元できます。</p>
         </section>
       </div>
@@ -1190,12 +1320,14 @@ function settingsScreen() {
   const busy = async (work: () => Promise<string>) => {
     if (isLocked()) return
     dataBusy = true
+    const owner = currentOwner()
     const controls = [...screen.querySelectorAll<HTMLButtonElement>('button')]
     controls.forEach(b => b.disabled = true)
-    try { notify(await work()) } catch (error) { notify(message(error)) }
+    try { const status = await work(); if (owner===currentOwner()) notify(status) }
+    catch (error) { if (owner===currentOwner()) notify(message(error)) }
     finally {
       dataBusy = false
-      if (token === generation) enter('settings')
+      if (token === generation) enter(owner===currentOwner() ? 'settings' : 'home')
     }
   }
   el('reset-timing').onclick = () => {
@@ -1269,17 +1401,23 @@ function settingsScreen() {
   el('sample').onclick = () => { void busy(() => changeDeck(settingsDeckMode, defaultDecks[settingsDeckMode])) }
   el('deck-out').onclick = () => download(settingsDeckMode + '.json', JSON.stringify(rawDecks[settingsDeckMode], null, 2), 'application/json')
   el('backup').onclick = () => { void busy(async () => {
-    download('typing-lab-backup.json', await runJob<Blob>({ type: 'export' }))
+    const owner = currentOwner()
+    const backup = await runJob<Blob>({ type: 'export',owner })
+    if (currentOwner() === owner) download('typing-lab-backup.json', backup)
     return 'バックアップを出力しました。'
   }) }
   el('restore').onclick = () => el<HTMLInputElement>('restore-file').click()
   el<HTMLInputElement>('restore-file').onchange = e => {
     const file = (e.currentTarget as HTMLInputElement).files?.[0]
     if (file) void busy(async () => {
-      const { imported, skipped } = await runJob<{ imported: number; skipped: number }>({ type: 'import', file })
-      cache = null
-      best = await personalBest()
-      return `復元 ${imported} 件 · 重複スキップ ${skipped} 件`
+      const progress = el('restore-progress')
+      progress.hidden = false
+      try {
+        const { imported, skipped } = await runJob<{ imported: number; skipped: number }>({ type: 'import', file })
+        cache = null
+        best = await personalBest()
+        return `復元 ${imported} 件 · 重複スキップ ${skipped} 件`
+      } finally { progress.hidden = true }
     })
   }
   el('delete').onclick = () => {
@@ -1296,7 +1434,8 @@ function settingsScreen() {
 enter(location.hash === '#account' ? 'account' : 'home')
 void (async () => {
   try {
-    await openDB()
+    await openDB(null)
+    await recoverDrafts(null)
     const saved = await Promise.all([settingsFromDB(), pref('question-decks', defaultDecks), personalBest(),
       pref<unknown>('question-filter', defaultQuestions), pref('launch', launch)])
     settings = { ...defaults, ...saved[0], timing: validTiming(saved[0].timing) ? saved[0].timing : timingDefaults }
@@ -1322,3 +1461,40 @@ void (async () => {
   }
   if (page === 'home' || page === 'settings' || page === 'practice') enter(page)
 })()
+
+async function refreshAccount(owner: string, history = false) {
+  const snap = await syncSnapshot(owner)
+  if (currentOwner() !== owner) return
+  cloudMissing = snap.meta.syncedAt ? snap.catalog.filter(row=>row.state==='ready' && !snap.local.has(row.source_id ?? row.id)).length : null
+  if (history) { cache=null; const next=await personalBest(owner); if (currentOwner()===owner) best=next }
+  if (page==='result' && play) await showResultCloud(play,snap)
+  const hint = el('sync-coverage')
+  if (hint) hint.textContent = coverageText()
+}
+function updateOwner() {
+  const account = startupAuth?.identity
+  const owner = account?.confirmed && !account.needsPassword ? account.id : null
+  if (owner === currentOwner()) return
+  useOwner(owner); cloudMissing=null; cache=null; best={}
+  engine?.setOwner(owner)
+  if (owner) void recoverDrafts(owner).then(()=>refreshAccount(owner,true)).catch(e=>notify(message(e)))
+  else void personalBest(null).then(v=>{if(currentOwner()===null)best=v})
+  if (recorder) el<HTMLButtonElement>('end-play')?.click()
+  else if (!pendingSave && page !== 'account') { play=null; enter('home') }
+}
+startupAuth?.watch(updateOwner)
+void startupAuth?.ready.then(updateOwner,()=>{})
+function coverageText() {
+  if (!currentOwner()) return ''
+  return '端末のログで集計します。' + (cloudMissing === null ? 'クラウドの概要は未同期です。' :
+    'クラウドのみの記録 ' + cloudMissing + ' 件。')
+}
+function coverage() { return '<p id="sync-coverage" class="hint">' + esc(coverageText()) + '</p>' }
+function analysisFilter() { return '<label>終了状態<select id="analysis-status">'+options([['all','すべて'],['complete','完走のみ'],['interrupted','途中終了のみ']],analysisStatus)+'</select></label>' }
+function interruptSummary(record: Play) {
+  const s=record.session, row=record.results.at(-1)
+  const text=record.words.find(w=>w.id===row?.wordId)?.text??'—'
+  const end=s.interruption
+  const kind=end ? { explicit:'操作で中断',focus:'フォーカス喪失',pagehide:'ページ非表示・離脱',recovered:'チェックポイントから復旧',pool:'問題不足' }[end.kind] : '記録された終了理由 '+s.reason
+  return '<section class="panel"><h2>途中終了の記録</h2><p>'+esc(kind)+' · 完了 '+record.results.filter(r=>r.complete).length+' 問 · 中断した問題 '+esc(text)+'</p><p>受理済み '+esc(end?.path??row?.path??'')+' · 正打鍵 '+s.k+' · ミス '+s.m+'</p>'+(end?'<p class="hint">中断時の表示 '+esc(end.display)+'</p>':'')+'</section>'
+}

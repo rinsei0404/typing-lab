@@ -131,6 +131,7 @@ def apply_settings(page):
     start(page)
     expect(page.locator(".live-summary")).to_be_hidden()
     expect(page.locator("#progress-label")).to_be_visible()
+    page.keyboard.press(page.locator("#current").inner_text())
     page.keyboard.press("Escape")
     expect(page.locator(".pagehead")).to_contain_text("途中終了 · 保存済み")
 
@@ -138,7 +139,7 @@ def apply_settings(page):
 def check_practice(page, folder):
     def fastest():
         return page.evaluate("""() => new Promise((resolve, reject) => {
-          const open = indexedDB.open('typing-lab-v04', 4);
+          const open = indexedDB.open('typing-lab-v04', 6);
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const db = open.result;
@@ -234,6 +235,7 @@ def check_practice(page, folder):
     page.locator('[data-practice="a"]:visible').click()
     expect(page.locator("#prompt")).to_be_visible(timeout=1000)
     expect(page.locator("#live-score")).to_have_count(0)
+    page.keyboard.press(page.locator("#current").inner_text())
     page.keyboard.press("Escape")
     expect(page.locator(".pagehead")).to_contain_text("途中終了 · 保存済み")
     go(page, "home")

@@ -1,4 +1,4 @@
-export const GAME_VERSION = '0.6.0'
+export const GAME_VERSION = '0.6.1'
 export const SCORE_VERSION = '2'
 export const ROMAN_VERSION = '1'
 export const TARGET = 300
@@ -49,6 +49,9 @@ export type Metrics = {
   nAccuracy: number | null; score: number | null
 }
 export type FocusMark = { time: number; type: 'blur' | 'hidden' | 'pagehide' }
+export type PlayStatus = 'all' | 'complete' | 'interrupted'
+export type Interruption = { kind: 'explicit' | 'focus' | 'pagehide' | 'recovered' | 'pool'; at: number;
+  order: number | null; path: string; display: string; normalized: number | null; candidates: string[] }
 export type Session = Metrics & {
   id: string; date: number; status: 'complete' | 'interrupted'; mode: PlayMode; practice: PracticePlan | null
   questions?: QuestionFilter
@@ -58,6 +61,7 @@ export type Session = Metrics & {
   sources: RunRules['sources']
   paceTarget: number | null
   reason: 'target' | 'escape' | 'focus' | 'pool'
+  interruption?: Interruption
   elapsed: number | null; n: number; k: number; m: number
   gameVersion: string; scoreVersion: string | null; romanVersion: string; settings: Settings
   start: number | null; end: number; timeOrigin: number; focus: FocusMark[]

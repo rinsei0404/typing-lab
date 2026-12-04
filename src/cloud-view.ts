@@ -7,6 +7,8 @@ import { empty, esc, metric, num, table } from './view'
 import { modeLabels } from './words'
 
 type Hooks = {
+  consent?: (owner:string,value:boolean)=>Promise<void> | undefined;
+  sync?: () => void;
   home: () => void;
   local: (offset: number) => Promise<{ rows: Session[]; total: number }>;
   prepare: (id: string) => Promise<CloudPrepared>;
@@ -69,7 +71,7 @@ export function renderAccount(root: HTMLElement, account: AccountClient | undefi
       <div class="controls">${action('consent', cloud.cloud_enabled ? 'クラウド保存を無効にする' : 'クラウド保存に同意して有効にする')}</div>
       <h3>クラウドのプレー</h3>${cloud.rows.length ? remoteRows(cloud.rows) : empty('クラウドのプレーはありません。')}
       ${paging('cloud', cloudOffset, cloud.rows.length, cloud.total)}
-      <h3>この端末のプレー</h3>${!local ? empty('端末の記録を読み込み中…') : !local.rows.length ? empty('端末にプレーがありません。') :
+      <h3>この端末のゲスト記録</h3>${!local ? empty('端末の記録を読み込み中…') : !local.rows.length ? empty('端末にプレーがありません。') :
         table(['プレー日時', 'モード', 'Score', '操作'], local.rows.map(s => [esc(day(s.date)), esc(labelMode(s.mode, s.discipline)), num(s.score),
           cloud?.cloud_enabled ? action('upload', 'このプレーをクラウドへ保存', s.id) : 'クラウド保存は無効']))}
       ${local ? paging('local', localOffset, local.rows.length, local.total) : ''}` : empty('一覧を更新すると保存状態を確認できます。')}</section>` : ''
@@ -84,7 +86,10 @@ export function renderAccount(root: HTMLElement, account: AccountClient | undefi
     const [remote, device] = await Promise.all([api.list(cloudOffset), hooks.local(localOffset)])
     if (identity?.id !== id || screen.signal.aborted) return
     if (!remote.rows.length && cloudOffset) { cloudOffset = Math.max(0, cloudOffset - cloudPageSize); return loadCloud(id) }
+    await hooks.consent?.(id,remote.cloud_enabled)
+    if (identity?.id !== id || screen.signal.aborted) return
     cloud = remote; local = device
+    await hooks.consent?.(id,remote.cloud_enabled)
   }
 
   async function run(callback: () => Promise<string | void>, progress = '') {
@@ -184,20 +189,26 @@ export function renderAccount(root: HTMLElement, account: AccountClient | undefi
     if (name === 'consent' && cloud) {
       const enabled = !cloud.cloud_enabled
       if (enabled && !confirm('選んだプレーの問題・成績・打鍵生ログをこのアカウントへ送信できるようにします。クラウド保存に同意しますか？')) return
-      void run(async () => { await (await account.api(owner.id, screen.signal)).consent(enabled); await loadCloud(owner.id);
+      void run(async () => { if (!enabled) await hooks.consent?.(owner.id,false); await (await account.api(owner.id, screen.signal)).consent(enabled); await loadCloud(owner.id);
         return enabled ? 'クラウド保存を有効にしました。' : 'クラウド保存を無効にしました。保存済みの記録はこの画面から管理できます。' })
     }
     if (name === 'upload' && cloud?.cloud_enabled && confirm('選択したプレーを「' + owner.email + '」のクラウドへ保存しますか？')) {
       void run(async () => {
-        const work = await hooks.prepare(id)
-        const api = await account.api(owner.id, screen.signal)
-        const outcome = await api.save(work, hooks.decode)
+        const upload = async () => {
+          const api = await account.api(owner.id, screen.signal)
+          return api.save(await hooks.prepare(id),hooks.decode)
+        }
+        const outcome = navigator.locks ? await navigator.locks.request('typing-lab:sync:' + owner.id,{signal:screen.signal},upload) : await upload()
+        hooks.sync?.()
         await loadCloud(owner.id)
         return outcome === 'exists' ? 'このプレーは保存済みです。' : 'クラウドに保存しました。'
       }, 'ログを圧縮して保存中…')
     }
     if (name === 'delete' && confirm('このプレーのクラウドにある成績とログを削除しますか？')) void run(async () => {
-      await (await account.api(owner.id, screen.signal)).remove(id); await loadCloud(owner.id); return 'クラウドから削除しました。'
+      const remove = async () => (await account.api(owner.id, screen.signal)).remove(id)
+      if (navigator.locks) await navigator.locks.request('typing-lab:sync:' + owner.id,{signal:screen.signal},remove)
+      else await remove()
+      hooks.sync?.(); await loadCloud(owner.id); return 'クラウドから削除しました。'
     })
     if (name === 'replay' || name === 'export') void run(async () => {
       const { metadata, file } = await (await account.api(owner.id, screen.signal)).get(id)

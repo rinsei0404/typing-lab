@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
 import { localCloudDatabase } from './cloud-postgres.mjs'
 const a = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
 const b = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'
@@ -109,4 +110,65 @@ test('PostgreSQLのRLS、権限、所有者、部分保存と削除の再試行'
   await role('authenticated', b)
   assert.equal((await list()).saved,1)
   assert.equal(await count('public.typing_lab_problems'),1)
+
+  // Apply the additive migration over a populated v0.6.0 database.
+  await db.exec('reset role')
+  await db.exec(await readFile(new URL('../supabase/migrations/202612020002_typing_lab_sync.sql',import.meta.url),'utf8'))
+  const feed = (after = 0) => value('select public.typing_lab_sync_changes($1)',[after])
+  const syncDelete = (id,purge) => value('select public.typing_lab_sync_delete($1,$2)',[id,purge])
+  await role('anon')
+  await assert.rejects(feed(), /permission denied/)
+  await assert.rejects(syncDelete(playB,true), /permission denied/)
+  await role('authenticated',unconfirmed)
+  await assert.rejects(feed(), /confirmed account required/)
+  await role('authenticated',b)
+  const existing = await feed()
+  assert.equal(existing.ready,1)
+  assert.equal(existing.bytes,42)
+  assert.equal(existing.rows[0].id,playB)
+  assert.equal(existing.rows[0].status,'complete')
+  assert.equal(existing.rows[0].purge_local,false)
+  assert.deepEqual((await feed(existing.rows[0].revision)).rows,[])
+  await role('authenticated',a)
+  assert.deepEqual((await feed()).rows,[])
+  assert.equal(await syncDelete(playB,true),false)
+  assert.equal(await count('public.typing_lab_sync'),1)
+  assert.equal((await feed()).rows[0].state,'deleted')
+  await assert.rejects(db.query("insert into public.typing_lab_sync(user_id,play_id,state) values ($1,$2,'deleted')",[a,other]), /permission denied/)
+
+  await consent(true)
+  await assert.rejects(prepare(playB), /play permanently deleted/)
+  assert.equal(await prepare(other),'pending')
+  await insertFile(a,other)
+  await finish(other)
+  const saved = (await feed()).rows.find(row=>row.id===other)
+  assert.equal(saved.id,other)
+  assert.equal(saved.state,'ready')
+  assert.equal(await syncDelete(other,false),true)
+  const deleting = (await feed(saved.revision)).rows[0]
+  assert.equal(deleting.state,'deleting')
+  assert.equal(deleting.purge_local,false)
+  assert.equal(deleting.source_id,null)
+  await assert.rejects(endDelete(other),/log deletion incomplete/)
+  assert.equal(await syncDelete(other,true),true)
+  const upgraded = (await feed(deleting.revision)).rows[0]
+  assert.equal(upgraded.purge_local,false)
+  assert.equal(await value('select purge_local from public.typing_lab_sync where play_id=$1',[other]),true)
+  assert.equal((await deleteFile(path(a,other))).rows.length,1)
+  await endDelete(other)
+  const deleted = (await feed(upgraded.revision)).rows[0]
+  assert.equal(deleted.state,'deleted')
+  assert.equal(deleted.purge_local,true)
+  assert.equal(await syncDelete(other,true),false)
+  await assert.rejects(prepare(other), /play permanently deleted/)
+  await role('authenticated',b)
+  assert.equal((await feed()).rows[0].id,playB)
+  assert.equal(await startDelete(playB),true)
+  await deleteFile(path(b,playB))
+  await endDelete(playB)
+  assert.equal((await feed()).rows[0].purge_local,false)
+  await assert.rejects(prepare(playB),/play permanently deleted/)
+  await db.exec('reset role')
+  await db.query('delete from auth.users where id=$1',[a])
+  assert.equal(await value('select count(*)::int from public.typing_lab_sync where user_id=$1',[a]),0)
 })

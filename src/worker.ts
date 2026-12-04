@@ -1,9 +1,11 @@
 import { createAnalysis, createContext } from './analysis'
 import { BACKUP_FORMAT, BACKUP_VERSION, parseBackup } from './backup'
 import { collectComparison, type CompareRequest } from './replay'
-import { getPlay, getSession, restorePlays, sessionsIn, visitPlays } from './db'
+import { getPlay, getSession, restorePlays, sessionsIn, useOwner, visitPlays } from './db'
 import { practiceReport, recentPracticePlays, weaknessReport } from './practice-report'
-import type { AnalysisScope, Play, QuestionMode } from './types'
+import type { AnalysisScope, Play, PlayStatus, QuestionMode } from './types'
+import type { Owner } from './sync-types'
+import { createCompletion } from './completion'
 import { createStability } from './stability'
 import { createRollover } from './motion'
 import { createOccurrences, type OccurrenceQuery, type WordScene } from './occurrences'
@@ -11,10 +13,11 @@ import { decodeCloudPlay, prepareCloudPlay, type CloudMetadata } from './cloud-f
 
 type Selection = { from: number; to: number; mode: AnalysisScope; discipline: QuestionMode | 'all' }
 type Filter = 'all' | 'clean' | 'missed'
-export type Job =
+type Work =
   | ({ type: 'analysis' | 'context'; filter: Filter; gram?: string } & Selection)
   | ({ type: 'stability' } & Selection)
   | ({ type: 'rollover' } & Selection)
+  | ({ type: 'completion' } & Selection)
   | ({ type: 'occurrences'; query: OccurrenceQuery } & Selection)
   | ({ type: 'word-scenes'; wordId: string } & Selection)
   | { type: 'stability-play' | 'result-analysis'; play: Play }
@@ -26,9 +29,12 @@ export type Job =
   | { type: 'cloud-prepare'; id: string }
   | { type: 'cloud-decode'; id: string; metadata: CloudMetadata; file: Blob }
 
+export type Job = Work & { owner?: Owner; status?: PlayStatus }
+
 const scope = self
 scope.onmessage = async (message: MessageEvent<Job>) => {
   const job = message.data
+  useOwner(job.owner ?? null)
   try {
     if (job.type === 'cloud-prepare') {
       const session = await getSession(job.id)
@@ -56,20 +62,20 @@ scope.onmessage = async (message: MessageEvent<Job>) => {
     }
     if (job.type === 'comparison') {
       const collector = collectComparison(job.request)
-      if (job.request.date > 0) await visitPlays(0, job.request.date, play => collector.add(play), job.request.mode)
+      if (job.request.date > 0) await visitPlays(0, job.request.date, play => collector.add(play), job.request.mode, job.status)
       scope.postMessage({ result: collector.finish() })
       return
     }
     if (job.type === 'weaknesses' || job.type === 'practice-report') {
-      const sessions = (await sessionsIn(0, Number.MAX_SAFE_INTEGER, 'measured')).filter(s => s.status === 'complete')
+      const sessions = (await sessionsIn(0, Number.MAX_SAFE_INTEGER, 'measured')).filter(s => job.type === 'practice-report' ? s.status === 'complete' : !job.status || job.status === 'all' || s.status === job.status)
       if (job.type === 'weaknesses') {
-        const plays = await Promise.all(sessions.slice(-recentPracticePlays).map(getPlay))
+        const plays = await Promise.all(sessions.slice(-recentPracticePlays).map(s=>getPlay(s)))
         scope.postMessage({ result: weaknessReport(plays, job.stall) })
       } else {
         const s = job.play.session
         const end = Math.max(s.date, s.timeOrigin + s.end)
-        const before = await Promise.all(sessions.filter(x => x.date < s.date).slice(-recentPracticePlays).map(getPlay))
-        const after = await Promise.all(sessions.filter(x => x.date > end).slice(0, recentPracticePlays).map(getPlay))
+        const before = await Promise.all(sessions.filter(x => x.date < s.date).slice(-recentPracticePlays).map(s=>getPlay(s)))
+        const after = await Promise.all(sessions.filter(x => x.date > end).slice(0, recentPracticePlays).map(s=>getPlay(s)))
         scope.postMessage({ result: practiceReport(job.play, before, after) })
       }
       return
@@ -100,17 +106,18 @@ scope.onmessage = async (message: MessageEvent<Job>) => {
           rows.push({ sessionId: play.session.id, date: play.session.date, mode: play.session.mode, order: row.order,
             time: row.displayAt, path: row.path })
         }
-      }, job.mode)
+      }, job.mode, job.status)
       scope.postMessage({ result: rows.reverse() })
       return
     }
     if ('from' in job) {
       const aggregate = job.type === 'stability' ? createStability(job.discipline) :
         job.type === 'rollover' ? createRollover(job.discipline) :
+        job.type === 'completion' ? createCompletion(job.discipline) :
         job.type === 'occurrences' ? createOccurrences(job.query, job.discipline) :
         job.type === 'context' && job.gram ? createContext(job.gram, job.discipline, job.filter) :
           createAnalysis(job.filter, job.discipline)
-      await visitPlays(job.from, job.to, play => aggregate.add(play), job.mode)
+      await visitPlays(job.from, job.to, play => aggregate.add(play), job.mode, job.type === 'completion' ? 'all' : job.status)
       scope.postMessage({ result: aggregate.finish() })
     }
   } catch (error) {

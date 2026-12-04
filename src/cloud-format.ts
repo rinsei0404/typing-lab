@@ -21,6 +21,7 @@ function approvedPlay(play: Play): Play {
     ...pick(s, 'id', 'date', 'status', 'mode', 'discipline', 'competitionVersion', 'paceTarget', 'reason', 'elapsed', 'n', 'k', 'm',
       'gameVersion', 'scoreVersion', 'romanVersion', 'start', 'end', 'timeOrigin', 'initial', 'firstCorrect', 'rkpm', 'nrkpm',
       'theoretical', 'priorBest', 'historicalWords', 'fallbackWords', 'wpm', 'nwpm', 'anwpm', 'accuracy', 'nAccuracy', 'score'),
+    ...(s.interruption ? { interruption: pick(s.interruption,'kind','at','order','path','display','normalized','candidates') } : {}),
     practice: s.practice && pick(s.practice, 'targets', 'style', 'count', 'density'),
     ...(s.questions ? { questions: { modes: s.questions.modes, length: s.questions.length && pick(s.questions.length,'min','max') } } : {}),
     goal: pick(s.goal, 'unit', 'value'), sources: s.sources.map(source => pick(source, 'mode', 'version', 'standard')),

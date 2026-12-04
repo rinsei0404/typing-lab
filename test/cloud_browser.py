@@ -34,10 +34,31 @@ class MockCloud:
         self.profiles = {}
         self.records = {}
         self.files = {}
+        self.markers = {}
+        self.revision = 0
+        self.cursors = []
+        self.failed_cursor = None
+        self.prepare_ids = []
         self.calls = []
         self.fail = None
         self.invite = secrets.token_hex(25)
         self.recovery = secrets.token_hex(25)
+
+    def mark(self, key, state, purge=False):
+        old = self.markers.get(key, {})
+        purge = purge or old.get('purge_local', False)
+        if old.get('state') == state and old.get('purge_local') == purge:
+            return
+        self.revision += 1
+        self.markers[key] = dict(id=key[1], source_key=old.get('source_key',key[1]), revision=self.revision, state=state, purge_local=purge)
+
+    def seed_overview(self, owner, id):
+        self.records[(owner,id)] = {
+            'row':dict(id=id,source_id=id,played_ms=1000,state='ready',mode='custom',discipline=None,
+                       status='complete',score=123,saved_at='2026-12-02T00:00:00Z'),
+            'manifest':dict(compressed_bytes=42,raw_sha256='a'*64,meta_sha256='b'*64)
+        }
+        self.mark((owner,id),'ready')
 
     def session(self, uid):
         expires = int(time.time()) + 3600
@@ -102,6 +123,24 @@ class MockCloud:
                 return reply({"rows": rows[body["p_offset"]:body["p_offset"]+25], "total": len(rows),
                               "saved": sum(r["state"] == "ready" for r in rows), "cloud_enabled": self.consent[uid],
                               "display_name": self.profiles.get(uid), "last_saved": next((r["saved_at"] for r in rows if r["state"] == "ready"), None)})
+            if name == "sync_changes":
+                self.cursors.append((uid,body['p_after']))
+                if body['p_after'] == self.failed_cursor:
+                    self.failed_cursor = None
+                    return route.abort('internetdisconnected')
+                rows = []
+                for record, marker in self.markers.items():
+                    if record[0] != uid or marker['revision'] <= body['p_after']:
+                        continue
+                    ready = self.records.get(record) if marker['state'] == 'ready' else None
+                    summary = dict(ready['row']) if ready else dict.fromkeys(('source_id', 'played_ms', 'mode', 'discipline', 'status', 'score', 'saved_at'))
+                    for field in ('compressed_bytes', 'raw_sha256', 'meta_sha256'):
+                        summary[field] = ready['manifest'][field] if ready else None
+                    rows.append({**summary, **marker,
+                                 'purge_local':marker['state'] == 'deleted' and marker['purge_local']})
+                active = [r for (owner, _), r in self.records.items() if owner == uid and r['row']['state'] == 'ready']
+                return reply(dict(rows=sorted(rows, key=lambda item: item['revision'])[:100], consent=self.consent[uid],
+                                  ready=len(active), bytes=sum(r['manifest']['compressed_bytes'] for r in active)))
             if name == "set_profile":
                 self.profiles[uid] = body["p_name"]
                 return reply(None, 204)
@@ -109,7 +148,14 @@ class MockCloud:
                 self.consent[uid] = body["p_enabled"]
                 return reply(None, 204)
             if name == "prepare_play":
-                assert self.consent[uid]
+                self.prepare_ids.append(key)
+                if not self.consent[uid]:
+                    return reply({'code': '42501', 'message': 'cloud consent required'}, 403)
+                if self.fail in ('quota', 'auth'):
+                    error, self.fail = self.fail, None
+                    return reply({'code': 'quota_exceeded'} if error == 'quota' else {}, 507 if error == 'quota' else 401)
+                if key in self.markers and self.markers[key]['state'] != 'ready':
+                    return reply({'code': '55000', 'message': 'play permanently deleted'}, 400)
                 if row:
                     assert row["manifest"]["raw_sha256"] == body["p_manifest"]["raw_sha256"]
                     return reply(row["row"]["state"])
@@ -126,19 +172,26 @@ class MockCloud:
                 assert len(self.files[key]) == body["p_compressed_bytes"]
                 row["manifest"]["compressed_bytes"] = body["p_compressed_bytes"]
                 row["row"].update(state="ready", saved_at="2026-12-02T00:00:00Z")
+                self.mark(key, 'ready')
                 return reply(None, 204)
             if name == "get_play":
                 return reply({k: v for k, v in row.items() if k != "row"} if row and row["row"]["state"] == "ready" else None)
-            if name == "begin_delete":
+            if name in ('begin_delete', 'sync_delete'):
                 if row:
-                    row["row"]["state"] = "deleting"
+                    row['row']['state'] = 'deleting'
+                    self.mark(key, 'deleting', body.get('p_purge', False))
+                elif name == 'sync_delete':
+                    self.mark(key, 'deleted', body.get('p_purge', False))
                 return reply(bool(row))
             if name == "finish_delete":
-                if self.fail == "delete":
-                    self.fail = None
+                if self.fail in ('delete','delete-stuck'):
+                    if self.fail == 'delete':
+                        self.fail = None
                     return reply({}, 500)
                 assert key not in self.files
                 self.records.pop(key, None)
+                if row:
+                    self.mark(key, 'deleted')
                 return reply(None, 204)
         if path.startswith("/storage/v1/object/"):
             if method == "DELETE":
@@ -280,6 +333,8 @@ def run(browser, url, folder):
     action(other, "delete").click()
     expect(other.get_by_text("クラウドのプレーはありません。")).to_be_visible()
     assert not mock.records and not errors, errors
+    action(other, 'logout').click()
+    expect(other.locator('#cloud-login')).to_be_visible()
     go(other, "settings")
     assert export_backup(other, folder / "after-delete.json") == local
     print("PASS log-out and account switch across tabs, recovery, interrupted deletion and local data retention")

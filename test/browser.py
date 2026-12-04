@@ -97,7 +97,7 @@ def check_version_isolation(browser, play):
     page.evaluate("window.seeded")
     expect(page.locator("#begin")).to_be_enabled()
     result = page.evaluate("""() => new Promise((resolve, reject) => {
-      const req = indexedDB.open('typing-lab-v04', 4);
+      const req = indexedDB.open('typing-lab-v04', 6);
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;
@@ -122,6 +122,85 @@ def check_version_isolation(browser, play):
     go(page, "history")
     expect(page.locator("#data")).to_contain_text("プレー記録がありません")
     context.close()
+
+def clone_play(play, id, date):
+    row = copy.deepcopy(play)
+    old_id = row["session"]["id"]
+    row["session"].update(id=id, date=date)
+    for result in row["results"]:
+        result["sessionId"] = id
+    for event in row["events"]:
+        event["sessionId"] = id
+        event["id"] = event["id"].replace(old_id, id)
+        if event["downId"]:
+            event["downId"] = event["downId"].replace(old_id, id)
+    return row
+
+
+def check_event_blocks_upgrade(browser, folder, play):
+    context = browser.new_context(accept_downloads=True, offline=True)
+    context.on("dialog", lambda dialog: dialog.accept())
+    context.add_init_script("""window.seededV5 = new Promise((resolve,reject) => {
+      const play = """ + json.dumps(play) + """;
+      const open = indexedDB.open('typing-lab-v04',5);
+      open.onerror = () => reject(open.error);
+      open.onupgradeneeded = () => {
+        const db = open.result;
+        const sessions = db.createObjectStore('sessions',{keyPath:'id'});
+        sessions.createIndex('date','date');
+        sessions.createIndex('modeDate',['mode','date']);
+        sessions.createIndex('best',['discipline','competitionVersion','status','scoreVersion','score']);
+        sessions.add(play.session);
+        const words = db.createObjectStore('words',{keyPath:'id'});
+        play.words.forEach(word=>words.add(word));
+        const results = db.createObjectStore('results',{keyPath:['sessionId','order']});
+        results.createIndex('session','sessionId');
+        results.createIndex('word','wordId');
+        play.results.forEach(row=>results.add(row));
+        const events = db.createObjectStore('events',{keyPath:['sessionId','seq']});
+        events.createIndex('session','sessionId');
+        play.events.forEach(event=>events.add(event));
+        db.createObjectStore('fastest',{keyPath:['scoreVersion','wordId']});
+        db.createObjectStore('syncQueue',{keyPath:'id'});
+        db.createObjectStore('cloudCatalog',{keyPath:'id'});
+        db.createObjectStore('drafts',{keyPath:'session.id'});
+        db.createObjectStore('draftEvents',{keyPath:['sessionId','seq']});
+        db.createObjectStore('prefs');
+      };
+      open.onsuccess = () => {open.result.close(); resolve()};
+    });""")
+    page = context.new_page()
+    page.goto(URL)
+    page.evaluate("window.seededV5")
+    expect(page.locator("#begin")).to_be_enabled()
+    go(page, "settings")
+    backup = export_backup(page, folder / "v5-export.json")
+    assert backup["plays"] == [play]
+    new = clone_play(play, "v6-blocks", play["session"]["date"] + 100)
+    incoming = folder / "v5-plus-new.json"
+    incoming.write_text(json.dumps({**backup, "plays": [play, new]}), encoding="utf-8")
+    page.locator("#restore-file").set_input_files(incoming)
+    expect(page.locator("#notice")).to_contain_text("復元 1 件 · 重複スキップ 1 件")
+    assert export_backup(page, folder / "v6-export.json")["plays"] == [play, new]
+
+    def store_counts():
+        return page.evaluate("""() => new Promise((resolve,reject) => {
+          const open=indexedDB.open('typing-lab-v04',6);
+          open.onerror=()=>reject(open.error);
+          open.onsuccess=()=>{
+            const db=open.result, tx=db.transaction(['events','eventBlocks']);
+            const legacy=tx.objectStore('events').count(), blocks=tx.objectStore('eventBlocks').count();
+            tx.oncomplete=()=>{db.close();resolve([legacy.result,blocks.result])};
+          };
+        })""")
+
+    assert store_counts() == [len(play["events"]), (len(play["events"]) + 255) // 256]
+    page.locator("#delete").click()
+    expect(page.locator("#notice")).to_contain_text("プレー記録を削除しました")
+    assert store_counts() == [0, 0]
+    context.close()
+    print("PASS v5-to-v6 mixed event storage, duplicate protection, identical JSON and deletion")
+
 
 def main():
     with sync_playwright() as pw, tempfile.TemporaryDirectory() as tmp:
@@ -177,6 +256,7 @@ def main():
         expect(page.locator(".pagehead")).to_contain_text("途中終了 · 保存済み")
         page.locator("#again").click()
         expect(page.locator("#japanese")).to_be_visible(timeout=4_500)
+        page.keyboard.press(page.locator("#current").inner_text())
         page.evaluate("window.dispatchEvent(new Event('blur'))")
         expect(page.locator(".pagehead")).to_contain_text("フォーカス喪失で中断 · 保存済み")
 
@@ -252,6 +332,7 @@ def main():
         assert restored == backup
         print("PASS offline gameplay, analysis, exports and restore")
         check_version_isolation(browser, second)
+        check_event_blocks_upgrade(browser, folder, second)
         print("PASS v0.4 IndexedDB starts independently and leaves legacy data intact")
 
         small = folder / "small.json"
@@ -275,20 +356,8 @@ def main():
         expect(page.locator("#notice")).to_contain_text("1 件追加")
         expect(page.locator(".panel").filter(has_text="出題データ")).to_contain_text("単文 101 問")
 
-        bulk = []
-        for i in range(160):
-            record = copy.deepcopy(second)
-            old_id = record["session"]["id"]
-            new_id = "batch-" + str(i)
-            record["session"].update(id=new_id, date=record["session"]["date"] + i + 100)
-            for r in record["results"]:
-                r["sessionId"] = new_id
-            for e in record["events"]:
-                e["sessionId"] = new_id
-                e["id"] = e["id"].replace(old_id, new_id)
-                if e["downId"]:
-                    e["downId"] = e["downId"].replace(old_id, new_id)
-            bulk.append(record)
+        date = second["session"]["date"]
+        bulk = [clone_play(second, "batch-" + str(i), date + i + 100) for i in range(160)]
         big = folder / "bulk.json"
         print("Checking large-data restore and input …")
         big.write_text(json.dumps({**backup, "plays": bulk}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")

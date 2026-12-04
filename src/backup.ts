@@ -43,6 +43,11 @@ export function validPlay(raw: unknown): raw is Play {
         s.historicalWords !== 0 || s.fallbackWords !== 0 || s.paceTarget !== null) ||
       !oneOf(s.status, ['complete', 'interrupted']) ||
       !oneOf(s.reason, ['target', 'escape', 'focus', 'pool']) ||
+      (s.interruption !== undefined && (!object(s.interruption) || s.status !== 'interrupted' || s.interruption.at !== s.end ||
+        !oneOf(s.interruption.kind, ['explicit','focus','pagehide','recovered','pool']) ||
+        (s.interruption.order !== null && !int(s.interruption.order)) ||
+        !fields(s.interruption,'path display',str) || !nullable(s.interruption.normalized) ||
+        !Array.isArray(s.interruption.candidates) || !s.interruption.candidates.every(str))) ||
       !fields(s, 'date end timeOrigin', finite) || !fields(s, 'n k m historicalWords fallbackWords', int) ||
       !fields(s, 'elapsed start wpm nwpm anwpm accuracy nAccuracy score initial firstCorrect rkpm nrkpm theoretical priorBest', nullable) ||
       !Array.isArray(s.focus) || !s.focus.every(x => object(x) && finite(x.time) && oneOf(x.type, ['blur', 'hidden', 'pagehide']))) return false

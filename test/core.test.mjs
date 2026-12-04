@@ -10,7 +10,7 @@ import { localCloudDatabase } from './cloud-postgres.mjs'
 
 const compiled = await build({
   stdin: { contents: ['roman', 'metrics', 'play', 'words', 'analysis', 'backup', 'db', 'types', 'replay', 'practice', 'practice-report', 'pace', 'stability',
-    'motion', 'playback', 'occurrences', 'cloud-format']
+    'motion', 'playback', 'occurrences', 'cloud-format', 'completion', 'sync-types']
     .map(m => "export * from './src/" + m + "'").join('\n'), resolveDir: process.cwd() },
   write: false, bundle: true, platform: 'node', format: 'esm'
 })
@@ -25,7 +25,8 @@ const {
   measured, timingBand, timingDefaults, validTiming, adjustedTime, createPracticeIndex, routeFor, searchPractice,
   practiceSet, practiceReport, weaknessReport, competitionCounts, activePaceTime, paceGaps, paceReport,
   createStability, distribution, stallStats, createContext, BACKUP_VERSION, wordPace, makePlayback, loopTime, after, jump,
-  buildMotion, createRollover, transition, concurrency, speedSeries, createOccurrences, prepareCloudPlay, decodeCloudPlay, cloudId, logLimit
+  buildMotion, createRollover, transition, concurrency, speedSeries, createOccurrences, prepareCloudPlay, decodeCloudPlay, cloudId, logLimit,
+  createCompletion, eligibleForAuto, retryState, syncDefaults
 } = await import(pathToFileURL(bundle))
 const graph = word => compileRoman(word)
 function type(word, input, preferences) {
@@ -388,7 +389,7 @@ test('別表記の検索と複合出題、出題経路と実入力を別々に�
   assert.throws(() => parseBackup(JSON.stringify({ format: 'typing-lab', version: BACKUP_VERSION, plays: [play] })), /参照/)
 })
 
-test('弱点と転移は通常完走と閾値を使い、転移は問題と位置の一致が必要', () => {
+test('弱点抽出は練習を除外し、転移は通常完走の問題と位置の一致が必要', () => {
   const { play } = fixture()
   const normal = { ...play, session: { ...play.session, status: 'complete' } }
   const practice = { ...normal, session: { ...normal.session, mode: 'practice',
@@ -396,7 +397,7 @@ test('弱点と転移は通常完走と閾値を使い、転移は問題と位�
   const baseline = Array(5).fill(normal)
   const weak = weaknessReport([...baseline, practice])
   assert.equal(weak.speed.find(row => row.target === 'ca').count, 5)
-  assert.equal(weak.speed.find(row => row.target === 'ca').speed, 400)
+  assert.equal(weak.speed.find(row => row.target === 'ca').speed, 450)
   assert.equal(weaknessReport([normal]).speed.length, 0)
   const later = structuredClone(normal)
   later.events.find(event => event.order === 0 && event.judgment === 'correct' && event.position === 3).time -= 50
@@ -405,6 +406,61 @@ test('弱点と転移は通常完走と閾値を使い、転移は問題と位�
   later.results[0].wordId = 'different'
   const unmatched = practiceReport(practice, baseline, Array(5).fill(later)).rows[0].transfer
   assert.deepEqual([unmatched.timingPairs, unmatched.beforeMs, unmatched.observedAfter], [0, null, 5])
+})
+
+test('中断チェックポイント、未完了の入力、完走率の分母、同期設定と再試行の境界', () => {
+  const [prompt] = prepareDeck({ version: 'test', words: [{ text:'テスト', reading:'てすと' }] }, {})
+  let now = 0
+  const make = id => new Recorder(id, 50, 0, defaults, [prompt], { now:()=>now, show() {} })
+  const tap = (r, key, up = true) => {
+    now += 100
+    const input = { key,code:key,time:now,handledAt:now,shift:false,ctrl:false,alt:false,meta:false,composing:false,repeat:false }
+    r.capture('keydown',input)
+    if (up) r.capture('keyup',input)
+  }
+  const before = make('before')
+  before.stop('escape',0)
+  const missed = make('first-miss')
+  missed.begin()
+  tap(missed,'@')
+  const checkpoint = structuredClone(missed.finish(now+3))
+  assert.equal(checkpoint.session.status,'interrupted')
+  assert.equal(checkpoint.session.interruption.kind,'recovered')
+  assert.equal(checkpoint.session.m,1)
+  assert.equal(checkpoint.results[0].firstAttemptAt,100)
+  assert.equal(checkpoint.results[0].firstCorrectAt,null)
+  assert.equal(missed.phase,'play')
+  for (const letter of 'tes') tap(missed,letter,letter!=='s')
+  missed.stop('escape',now + 800)
+  const partial = missed.finish()
+  assert.equal(partial.session.interruption.path,'tes')
+  assert.equal(partial.results[0].complete,false)
+  assert.equal(partial.results[0].rkpm,null)
+  const analysis = createAnalysis()
+  analysis.add(partial)
+  assert.ok(analysis.finish().grams.some(g=>g.gram==='tes'))
+  assert.equal(weaknessReport(Array(5).fill(partial)).referenceCount,10)
+  const complete = new Recorder('done', 50, 0, defaults, [prompt], { now:()=>now, show() {} },null,
+    undefined,{mode:'custom',discipline:null,paceTarget:null,sources:[],goal:{unit:'questions',value:1}})
+  complete.begin()
+  while (complete.phase === 'play') tap(complete,complete.input.display[complete.input.path.length])
+  const aggregate = createCompletion()
+  for (const play of [before.finish(),checkpoint,partial,complete.finish()]) aggregate.add(play)
+  const report = aggregate.finish()
+  assert.equal(report.complete.plays,1)
+  assert.equal(report.interrupted.plays,2)
+  assert.equal(report.daily[0].rate,1/3)
+  assert.equal(report.interrupted.iki.count,2)
+  assert.equal(report.interrupted.iki.median,100)
+  assert.equal(report.interrupted.stalls.count,0)
+  assert.equal(report.examples[0].misses,1)
+  assert.equal(eligibleForAuto(partial.session,syncDefaults),false)
+  assert.equal(eligibleForAuto(checkpoint.session,{...syncDefaults,autoSave:true}),true)
+  assert.equal(eligibleForAuto(checkpoint.session,{...syncDefaults,autoSave:true,interrupted:false}),false)
+  assert.equal(eligibleForAuto(before.finish().session,{...syncDefaults,autoSave:true}),false)
+  assert.deepEqual(retryState(3,true,100),{state:'retry',next:8100})
+  assert.deepEqual(retryState(6,true,100),{state:'failed',next:0})
+  assert.deepEqual(retryState(1,false,100),{state:'failed',next:0})
 })
 
 function record(prompts, rules, questions, wrong = false, id = 'rules') {

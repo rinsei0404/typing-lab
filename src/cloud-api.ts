@@ -1,5 +1,6 @@
 import type { CloudMetadata, CloudPrepared } from './cloud-format'
 import type { PlayMode, QuestionMode } from './types'
+import type { SyncFeed } from './sync-types'
 
 export type CloudConfig = { url: string; key: string }
 export type CloudRow = { id: string; source_id: string; played_ms: number; mode: PlayMode; discipline: QuestionMode | null;
@@ -9,10 +10,11 @@ export const cloudPageSize = 25
 const bucket = 'typing-lab-logs'
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 
-class CloudHttpError extends Error {
+export class CloudHttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message) }
 }
 
+export class CloudNetworkError extends Error {}
 export async function cloudFetch(url: RequestInfo | URL, init: RequestInit = {}) {
   const stop = AbortSignal.timeout(60_000)
   try {
@@ -20,7 +22,7 @@ export async function cloudFetch(url: RequestInfo | URL, init: RequestInit = {})
       credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error' })
   } catch {
     if (init.signal?.aborted) throw new Error('アカウントまたは画面が切り替わりました。')
-    throw new Error('クラウドと通信できません。接続を確認して再試行してください。')
+    throw new CloudNetworkError('クラウドと通信できません。接続を確認して再試行してください。')
   }
 }
 
@@ -33,8 +35,9 @@ async function failure(response: Response) {
     body.message === 'cloud consent required' ? 'クラウド保存を有効にしてください。' :
     status === 403 || code === '42501' ? '確認済みのアカウントに操作権限がありません。' :
     code === '23505' ? '同じ ID の別データが既にあります。現在の記録を確認してください。' :
+    body.message === 'play permanently deleted' ? 'この記録IDはクラウドで削除済みです。再送信を停止しました。' :
     code === '55000' ? '保存または削除が途中です。一覧を更新して再試行してください。' :
-    status === 413 ? 'クラウド保存の容量上限を超えています。' :
+    status === 413 || status === 507 || /quota|storagefull/i.test(code) ? 'クラウド保存の容量上限を超えています。' :
     status === 429 ? '利用制限に達しました。時間をおいて再試行してください。' :
     'クラウド操作に失敗しました（HTTP ' + status + '）。一覧を更新して再試行してください。'
   return new CloudHttpError(status, code, msg)
@@ -59,6 +62,7 @@ export function cloudApi(config: CloudConfig, user: { id: string; token: string 
   const file = async (id: string) => (await request('/storage/v1/object/authenticated/' + bucket + '/' + route(id), 'GET')).blob()
   return {
     list: (offset: number) => rpc<CloudList>('list_plays', { p_offset: offset }),
+    changes: (after: number) => rpc<SyncFeed>('sync_changes', {p_after: after}),
     profile: (name: string) => rpc<void>('set_profile', { p_name: name }),
     consent: (enabled: boolean) => rpc<void>('cloud_consent', { p_enabled: enabled }),
     async save(prepared: CloudPrepared, verify: (id: string, metadata: CloudMetadata, file: Blob) => Promise<unknown>) {
@@ -85,9 +89,9 @@ export function cloudApi(config: CloudConfig, user: { id: string; token: string 
       if (!metadata) throw new Error('再生できるクラウド記録が見つかりません。')
       return { metadata, file: await file(id) }
     },
-    async remove(id: string) {
+    async remove(id: string, purge?: boolean) {
       const path = route(id)
-      if (!await rpc<boolean>('begin_delete', { p_id: id })) return
+      if (!await (purge === undefined ? rpc<boolean>('begin_delete', { p_id:id }) : rpc<boolean>('sync_delete',{p_id:id,p_purge:purge}))) return
       try { await request('/storage/v1/object/' + bucket, 'DELETE', JSON.stringify({ prefixes: [path] })) } catch (error) {
         if (!(error instanceof CloudHttpError) || (error.status !== 404 && error.code !== 'NoSuchKey')) throw error
       }

@@ -137,7 +137,11 @@ export class Recorder {
     else this.nextWord()
     return event
   }
-  finish(): Play {
+  finish(checkpoint?: number): Play {
+    const reason = checkpoint === undefined ? this.reason : 'focus'
+    const end = checkpoint ?? this.endedAt
+    const lastFocus = this.focus.at(-1)?.type
+    const kind = checkpoint !== undefined ? 'recovered' : reason === 'escape' ? 'explicit' : reason === 'pool' ? 'pool' : lastFocus === 'pagehide' || lastFocus === 'hidden' ? 'pagehide' : 'focus'
     const start = this.results[0]?.displayAt ?? null
     const lastCorrect = this.results.findLast(w => w.lastCorrectAt !== null)?.lastCorrectAt ?? null
     const elapsed = start !== null && lastCorrect !== null ? Math.max(0, lastCorrect - start) : null
@@ -150,9 +154,12 @@ export class Recorder {
         goal: this.rules.goal, discipline: this.rules.discipline, paceTarget: this.rules.paceTarget, sources: this.rules.sources,
         competitionVersion: this.rules.mode === 'competition' ? COMPETITION_RULES_VERSION : null,
         ...(this.questions ? { questions: this.questions } : {}),
-        status: this.reason === 'target' ? 'complete' : 'interrupted', reason: this.reason,
+        status: reason === 'target' ? 'complete' : 'interrupted', reason,
+        ...(reason === 'target' ? {} : { interruption: { kind, at: end, order: this.word?.order ?? null,
+          path: this.input?.path ?? '', display: this.input?.display ?? '', normalized: this.input?.normalized ?? null,
+          candidates: this.input?.candidates ?? [] } }),
         gameVersion: GAME_VERSION, scoreVersion: this.practice ? null : SCORE_VERSION, romanVersion: ROMAN_VERSION,
-        n: this.completedN, k, m, elapsed, start, end: this.endedAt, timeOrigin: this.timeOrigin, focus: this.focus,
+        n: this.completedN, k, m, elapsed, start, end, timeOrigin: this.timeOrigin, focus: this.focus,
         initial: mean(this.results.map(w => w.firstAt === null ? null : w.firstAt - w.displayAt)),
         firstCorrect: mean(this.results.map(w => w.firstCorrectAt === null ? null : w.firstCorrectAt - w.displayAt)),
         rkpm: mean(this.results.map(w => w.rkpm)), nrkpm: mean(this.results.map(w => w.nrkpm)),
