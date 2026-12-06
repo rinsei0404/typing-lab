@@ -3,7 +3,7 @@ import { validTiming } from './replay'
 import { validPlan } from './practice'
 import { defaultDecks, prepareDeck, validQuestions } from './words'
 import { validPaceTarget } from './pace'
-import { ghostPrompts, matchOutcome, validGhostOpponent } from './ghost'
+import { ghostPrompts, isRaceMode, matchOutcome, validGhostOpponent, validRaceSettings } from './ghost'
 export const BACKUP_FORMAT = 'typing-lab'
 export const BACKUP_VERSION = 3
 function object(value: unknown): value is Record<string, unknown> {
@@ -23,7 +23,8 @@ const sound = (x: unknown) => object(x) && bool(x.enabled) && finite(x.volume) &
 const settings = (x: unknown): x is Settings => object(x) && sound(x.correctSound) && sound(x.missSound) &&
   int(x.countdown) && Number(x.countdown) <= 5 &&
   oneOf(x.theme, ['light', 'dark', 'system']) && object(x.preferences) && Object.values(x.preferences).every(str) &&
-  (x.live === undefined || bool(x.live)) && (x.ghostDetails === undefined || bool(x.ghostDetails)) && (x.timing === undefined || validTiming(x.timing))
+  (x.live === undefined || bool(x.live)) && (x.ghostDetails === undefined || bool(x.ghostDetails)) &&
+  (x.ghostRace === undefined || validRaceSettings(x.ghostRace)) && (x.timing === undefined || validTiming(x.timing))
 
 const standardIds: Partial<Record<QuestionMode, Set<string>>> = {}
 
@@ -68,6 +69,7 @@ export function validPlay(raw: unknown): raw is Play {
     if (!validGhostOpponent(opponent) || !object(s.ghost) || s.discipline !== opponent.data.discipline ||
         s.competitionVersion !== null || s.paceTarget !== null || s.priorBest !== null || s.theoretical !== null ||
         s.historicalWords !== 0 || s.fallbackWords !== 0 || s.goal.unit !== 'questions' || s.goal.value !== opponent.data.words.length ||
+        (s.ghost.raceMode !== undefined && !isRaceMode(s.ghost.raceMode)) ||
         s.ghost.id !== opponent.id || s.ghost.name !== opponent.name || s.ghost.origin !== opponent.origin ||
         s.ghost.rivalScore !== opponent.data.score || s.ghost.outcome !== matchOutcome(s as unknown as Play['session'],opponent.data)) return false
     const prompts = ghostPrompts(opponent.data)

@@ -1,7 +1,7 @@
 import { adjustedTime, score } from './metrics'
 import { RomanInput } from './roman'
 import { COMPETITION_RULES_VERSION, competitionCounts, questionModes, ROMAN_VERSION, SCORE_VERSION,
-  type Play, type QuestionMode, type Session, type WordResult } from './types'
+  type Play, type QuestionMode, type Session, type Settings, type WordResult } from './types'
 import { prepareDeck, type Prompt } from './words'
 
 export const GHOST_FORMAT = 1
@@ -22,7 +22,23 @@ export type GhostSummary = {
 }
 export type GhostOpponent = { id: string; name: string; origin: 'local' | 'shared'; data: GhostData }
 export type MatchOutcome = 'win' | 'loss' | 'draw' | 'forfeit' | 'unscored'
-export type GhostMatch = { id: string; name: string; origin: GhostOpponent['origin']; rivalScore: number; outcome: MatchOutcome }
+export const raceModeLabels = { word: 'ワード単位レース', cumulative: '累積レース' } as const
+export type RaceMode = keyof typeof raceModeLabels
+export const raceDisplayLabels = {
+  cursor: 'ゴーストカーソル', underline: 'ゴースト下線', miss: '相手のミス演出',
+  rounds: 'プレー中のワード別勝敗', bars: '全体進捗バー'
+} as const
+export type RaceSettings = { mode: RaceMode } & Record<keyof typeof raceDisplayLabels, boolean>
+const raceDefaults: RaceSettings = { mode: 'word', cursor: true, underline: true, miss: true, rounds: true, bars: true }
+export const isRaceMode = (mode: unknown): mode is RaceMode => mode === 'word' || mode === 'cumulative'
+export const validRaceSettings = (value: unknown): value is RaceSettings => object(value) && isRaceMode(value.mode) &&
+  Object.keys(raceDisplayLabels).every(key => typeof value[key] === 'boolean')
+export function raceSettingsFrom(settings: Settings): RaceSettings {
+  if (validRaceSettings(settings.ghostRace)) return settings.ghostRace
+  return settings.ghostDetails === false ? { ...raceDefaults, cursor: false, underline: false, miss: false, rounds: false } : raceDefaults
+}
+export type GhostMatch = { id: string; name: string; origin: GhostOpponent['origin']; rivalScore: number;
+  outcome: MatchOutcome; raceMode?: RaceMode }
 
 export function ghostEligible(s: Session) {
   return s.mode === 'competition' && s.status === 'complete' && s.discipline !== null &&
@@ -159,6 +175,44 @@ export function wordScore(word: Pick<WordResult,'complete'|'firstAttemptAt'|'las
     ms === null ? undefined : {steps:word.n-1,ms,misses:word.m})
 }
 
+export type RoundOutcome = 'win' | 'loss' | 'draw'
+export function roundResult(row: Pick<WordResult,'complete'|'displayAt'|'lastCorrectAt'>, word: GhostWord) {
+  if (!row.complete || row.lastCorrectAt === null) return null
+  const own = Math.round(row.lastCorrectAt-row.displayAt)
+  const rival = Math.round(word.lastCorrectAt-word.displayAt)
+  const gap = own-rival
+  const outcome: RoundOutcome = gap < 0 ? 'win' : gap > 0 ? 'loss' : 'draw'
+  return { own, rival, gap, outcome }
+}
+
+export function roundSummary(rounds: readonly (ReturnType<typeof roundResult>)[]) {
+  const count = { win: 0, loss: 0, draw: 0 }
+  let streak = 0, maxWin = 0, maxLoss = 0
+  for (const round of rounds) {
+    if (!round) continue
+    count[round.outcome]++
+    streak = round.outcome === 'win' ? Math.max(0, streak) + 1 :
+      round.outcome === 'loss' ? Math.min(0, streak) - 1 : 0
+    maxWin = Math.max(maxWin, streak)
+    maxLoss = Math.max(maxLoss, -streak)
+  }
+  return { ...count, streak: Math.max(0, streak), maxWin, maxLoss }
+}
+
+const missFlashMs = 220
+export function wordRaceClock(word: GhostWord) {
+  const { displayAt, lastCorrectAt, progress, misses } = word
+  let point = 0, miss = 0
+  // The caller starts a fresh clock for every displayed word.
+  return (ms: number) => {
+    while (point < progress.length && progress[point][0]-displayAt <= ms) point++
+    while (miss < misses.length && misses[miss]-displayAt <= ms) miss++
+    const reading = point ? progress[point-1][1] : 0
+    return { reading, finished: ms >= lastCorrectAt-displayAt,
+      missed: miss > 0 && ms-(misses[miss-1]-displayAt) < missFlashMs }
+  }
+}
+
 export function raceClock(data: GhostData) {
   let order = 0, point = 0, miss = 0, lastMiss = -Infinity, scoreSoFar: number | null = null
   const adjusted = {steps:0,ms:0,misses:0}
@@ -167,7 +221,7 @@ export function raceClock(data: GhostData) {
     // The caller supplies monotonically increasing frames from one race.
     while (order < data.words.length && data.words[order].lastCorrectAt <= ms) {
       const word = data.words[order]
-      if (word.misses.length) lastMiss = word.misses.at(-1)!
+      lastMiss = word.misses.at(-1) ?? -Infinity
       n += word.min; k += word.k
       adjusted.steps += word.min - 1
       adjusted.ms += adjustedTime({...word,complete:true}) ?? 0
@@ -176,14 +230,16 @@ export function raceClock(data: GhostData) {
       order++; point = 0; miss = 0
     }
     if (order === data.words.length)
-      return {order, part:1, total:1, active:false, score:data.score, missed:ms-lastMiss<220}
+      return {order, reading:data.words[order-1].units, part:1, total:1, active:false, score:data.score, missed:ms-lastMiss<missFlashMs}
     const word = data.words[order]
     const active = ms >= word.displayAt
     if (active) {
       while (point < word.progress.length && word.progress[point][0] <= ms) point++
       while (miss < word.misses.length && word.misses[miss] <= ms) lastMiss = word.misses[miss++]
     }
-    const part = point ? word.progress[point-1][1]/word.units : 0
-    return {order,part,total:(order+part)/data.words.length,active,score:scoreSoFar,missed:ms-lastMiss<220}
+    const reading = point ? word.progress[point-1][1] : 0
+    const part = reading/word.units
+    return {order,reading,part,total:(order+part)/data.words.length,active,score:scoreSoFar,
+      missed:miss>0 && ms-lastMiss<missFlashMs}
   }
 }

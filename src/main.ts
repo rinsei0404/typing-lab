@@ -6,8 +6,9 @@ import { currentOwner, useOwner, saveDraft, recoverDrafts, deleteLocal, clearRec
 import { getCloudAuth, takeEmailLink } from './cloud-auth'
 import { renderAccount } from './cloud-view'
 import { decodeGhostShare, renderGhostLobby, type GhostTTL } from './ghost-view'
-import { ghostEligible, ghostPrompts, GHOST_MAX_BYTES, matchOutcome, type GhostData, type GhostOpponent } from './ghost'
-import { attachRaceLane, ghostHistoryTable, ghostResultHTML, raceLane } from './race-view'
+import { ghostEligible, ghostPrompts, GHOST_MAX_BYTES, matchOutcome, raceDisplayLabels, raceModeLabels, raceSettingsFrom,
+  type GhostData, type GhostOpponent, type RaceMode, type RaceSettings } from './ghost'
+import { attachGhostGapChart, attachRaceLane, ghostHistoryTable, ghostResultHTML, raceCursor, raceLane } from './race-view'
 import { cloudId, type CloudPrepared } from './cloud-format'
 import { createSync } from './sync'
 import { renderSyncPanel } from './sync-view'
@@ -45,6 +46,7 @@ type Page = 'home' | 'practice' | 'play' | 'result' | 'history' | 'keys' | 'gram
 let page: Page = 'home'
 let emailLink = takeEmailLink()
 let ghostCodeInput = takeGhostCode()
+let ghostRaceChoice: RaceMode | undefined
 let ghostLinkPending = Boolean(ghostCodeInput)
 let ghostLoginReturn = false
 let ghostSource: {record:Play; opponent:GhostOpponent; storedId?:string} | null = null
@@ -246,6 +248,7 @@ function ghostScreen() {
     remember: code => { ghostCodeInput = code; ghostLinkPending = false },
     login: () => { ghostLoginReturn = true; enter('account') }, history: () => enter('ghost-history'),
     local:()=>sessionsIn(0,Number.MAX_SAFE_INTEGER,'competition',owner),
+    mode: ghostRaceChoice ?? raceSettingsFrom(settings).mode, chooseMode: mode => { ghostRaceChoice = mode },
     choose:id=>void chooseGhost(id),start:startGhost,
     fetch:async (code,download,signal)=>(await ghostAccount(signal)).ghostFetch(code,download),
     list:async signal=>(await ghostAccount(signal)).ghostList(),
@@ -291,23 +294,23 @@ async function issueGhost(choice: NonNullable<typeof ghostSource>, ttl: GhostTTL
   }
   return api.ghostIssue(id,packed.metadata.manifest.raw_sha256,ttl,timings)
 }
-function startGhost(opponent: GhostOpponent, code?: string) {
+function startGhost(opponent: GhostOpponent, mode: RaceMode, code?: string) {
   if (!ready || isLocked()) return
   try {
     const prompts=ghostPrompts(opponent.data,settings.preferences)
     if (code) ticket={id:opponent.id,code}
-    begin(null,prompts,{modes:[opponent.data.discipline],length:null},undefined,opponent)
+    begin(null,prompts,{modes:[opponent.data.discipline],length:null},undefined,{opponent,mode})
   } catch(error) { notify(message(error)) }
 }
-async function rematch(opponent: GhostOpponent) {
-  if (opponent.origin==='local') { startGhost(opponent); return }
+async function rematch(opponent: GhostOpponent, mode: RaceMode) {
+  if (opponent.origin==='local') { startGhost(opponent,mode); return }
   if (ticket?.id!==opponent.id) { enter('ghost'); notify('再戦する対戦コードを入力してください。'); return }
   const token=generation
   const code=ticket.code
   try {
     const fresh=decodeGhostShare(await (await ghostAccount()).ghostFetch(code,true))
     if (fresh.id!==opponent.id) throw new Error('共有記録が変わりました。')
-    if (token===generation) startGhost(fresh,code)
+    if (token===generation) startGhost(fresh,mode,code)
   } catch(error) { if(token===generation) notify(message(error)) }
 }
 function ghostHistoryScreen() {
@@ -502,8 +505,10 @@ screen.addEventListener('click', event => {
   const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-practice]')
   if (button) startPractice({ ...practiceDefaults, targets: [button.dataset.practice!] })
 })
-function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter = questions, previous?: Pick<Session, 'mode' | 'goal' | 'discipline' | 'paceTarget'>, opponent?: GhostOpponent) {
+function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter = questions, previous?: Pick<Session, 'mode' | 'goal' | 'discipline' | 'paceTarget'>, match?: { opponent: GhostOpponent; mode: RaceMode }) {
   if (!ready || isLocked()) return
+  const opponent = match?.opponent
+  const race = match ? { ...raceSettingsFrom(settings), mode: match.mode } : null
   const mode = opponent ? 'ghost' : practice ? 'practice' : previous?.mode ?? launch.mode
   const discipline = opponent?.data.discipline ?? (mode === 'competition' ? previous?.discipline ?? launch.discipline : null)
   const goal = practice ? { unit: 'questions', value: practice.count } as const :
@@ -529,15 +534,16 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
   enter('play')
   nav.inert = true
   const showLive = settings.live !== false
+  const showProgress = !race && (showLive || discipline)
   const fields = [...(practice ? [] : [['score', mode === 'custom' ? '暫定 参考 Score' : '暫定 Score'], ['anwpm', 'ANWPM']]),
     ['wpm', 'WPM'], ['nwpm', 'NWPM'], ['accuracy', '正確率'], ['time', '経過'], ['words', '完了ワード']]
   screen.innerHTML = `<section id="play" class="panel arena">
-    <div class="arena-top"><span id="play-status" class="arena-status">準備</span><span class="mini-number" id="progress-label" ${showLive || discipline ? '' : 'hidden'}>0 / ${goal.value}</span></div>
-    <progress id="progress" ${showLive || discipline ? '' : 'hidden'} max="${goal.value}" value="0" aria-label="${goal.unit === 'questions' ? '完了問題数' : '完了したワードの最短打鍵数'}"></progress>
-    ${opponent ? raceLane(settings.ghostDetails !== false) : ''}
+    <div class="arena-top"><span id="play-status" class="arena-status">準備</span><span class="mini-number" id="progress-label" ${showProgress ? '' : 'hidden'}>0 / ${goal.value}</span></div>
+    <progress id="progress" ${showProgress ? '' : 'hidden'} max="${goal.value}" value="0" aria-label="${goal.unit === 'questions' ? '完了問題数' : '完了したワードの最短打鍵数'}"></progress>
+    ${race ? raceLane(race) : ''}
     <div class="arena-center"><div id="counter" class="countdown"></div>
       <div id="prompt" hidden><div id="japanese" class="jp"></div><div id="roman-frame" class="roman-frame">
-        <div id="roman-viewport" class="roman-viewport"><div id="roman" class="roma"><span id="typed" class="done"></span><span id="current" class="current"></span><span id="tail"></span></div></div>
+        <div id="roman-viewport" class="roman-viewport"><div id="roman" class="roma"><span id="typed" class="done"></span><span id="current" class="current"></span><span id="tail"></span>${race ? raceCursor(race) : ''}</div></div>
         ${target === null ? '' : '<span class="pace-marker" id="pace-marker" aria-hidden="true"></span>'}
       </div><p id="input-progress" class="hint"></p>${target === null ? '' : '<p id="pace-live" class="pace-live"></p>'}</div>
     </div>
@@ -549,7 +555,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
       </div><div class="hint live-note">${practice ? '速度・正確率は完了ワードが対象' : 'スコア・速度・正確率は完了ワードが対象'}</div>
     </div>
     <div class="arena-foot"><span class="hint">${practice ? practiceLabels[practice.style] + ' · ' +
-      esc(practice.targets.map(targetLabel).join(' / ')) : opponent ? 'ゴースト対戦 · ' + modeLabels[opponent.data.discipline] : discipline ? '競技 · ' + modeLabels[discipline] : 'カスタム · 最短 ' + goal.value + ' 打鍵'}</span><button id="end-play" type="button" tabindex="-1"><kbd>Esc</kbd> 中断</button></div>
+      esc(practice.targets.map(targetLabel).join(' / ')) : opponent && race ? raceModeLabels[race.mode] + ' · ' + modeLabels[opponent.data.discipline] : discipline ? '競技 · ' + modeLabels[discipline] : 'カスタム · 最短 ' + goal.value + ' 打鍵'}</span><button id="end-play" type="button" tabindex="-1"><kbd>Esc</kbd> 中断</button></div>
   </section>`
   const progress = el<HTMLProgressElement>('progress')
   const progressLabel = el('progress-label')
@@ -578,6 +584,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
   }
   const recordedSettings = structuredClone(settings)
   delete recordedSettings.ghostDetails
+  delete recordedSettings.ghostRace
   const currentRecorder = new Recorder(crypto.randomUUID(), Date.now(), performance.timeOrigin, recordedSettings, selected, {
     now: () => performance.now(),
     show(word, row) {
@@ -587,11 +594,13 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
       prompt.hidden = false
       japanese.textContent = word.word.text
       japanese.classList.toggle('long-prompt', word.word.questionMode === 'long')
-      status.textContent = '第 ' + (row.order + 1) + ' 問' + (discipline ? ' / ' + goal.value + ' 問' : '')
+      status.textContent = race ? 'ラウンド ' + (row.order + 1) + ' / ' + goal.value :
+        '第 ' + (row.order + 1) + ' 問' + (discipline ? ' / ' + goal.value + ' 問' : '')
       progress.value = goal.unit === 'questions' ? row.order : currentRecorder.completedN
       progressLabel.textContent = progress.value + ' / ' + goal.value
       paint()
       row.displayAt = performance.now()
+      raceView?.reset()
       requestAnimationFrame(() => {
         if (currentRecorder.word !== row || currentRecorder.phase !== 'play') return
         row.frameBeforePaint = performance.now()
@@ -604,10 +613,10 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
   recorder = currentRecorder
   function record(checkpoint?: number) {
     const value = currentRecorder.finish(checkpoint)
-    if (opponent) {
+    if (opponent && race) {
       value.opponent = opponent
       value.session.ghost = { id: opponent.id, name: opponent.name, origin: opponent.origin,
-        rivalScore: opponent.data.score, outcome: matchOutcome(value.session, opponent.data) }
+        rivalScore: opponent.data.score, outcome: matchOutcome(value.session, opponent.data), raceMode: race.mode }
     }
     return value
   }
@@ -630,7 +639,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
   },4000)
   const track = attachTypingTrack(currentRecorder, el('roman-viewport'), roman, current, el('input-progress'),
     target === null ? null : el('pace-marker'), target === null ? null : el('pace-live'))
-  const stopRace = opponent ? attachRaceLane(el('race-lane'), currentRecorder, opponent, settings.ghostDetails !== false) : undefined
+  const raceView = opponent && race ? attachRaceLane(screen, currentRecorder, opponent, race) : undefined
   if (showLive) {
     const values = fields.map(([id]) => el('live-' + id))
     const updateLive = () => {
@@ -695,7 +704,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
       clearTimeout(countTimer)
       clearInterval(liveTimer)
       track.dispose()
-      stopRace?.()
+      raceView?.dispose()
       status.textContent = currentRecorder.reason === 'target' ? '完走' : '中断'
       el<HTMLButtonElement>('end-play').disabled = true
     }
@@ -898,7 +907,10 @@ function raceResultScreen(shown: Play, running: string) {
     <button id="see-history" ${pendingSave ? 'disabled' : ''}>対戦履歴</button><button id="result-replay" ${pendingSave ? 'disabled' : ''}>自分のリプレイ</button>
     <button id="go-home" ${pendingSave ? 'disabled' : ''}>トップページへ</button>
     ${!pendingSave && !resultSaved ? '<button id="retry-save">保存を再試行</button><button id="rescue">この対戦を JSON で保存</button>' : ''}</div>`
-  el('again').onclick = () => void rematch(opponent)
+  const canvas = el<HTMLCanvasElement>('race-gap-chart')
+  if (canvas && !pendingSave) disposeReplay = attachGhostGapChart(canvas, shown)
+  const raceMode = shown.session.ghost.raceMode ?? 'cumulative'
+  el('again').onclick = () => void rematch(opponent, raceMode)
   el('see-history').onclick = () => { ghostHistoryFilter = opponent.id; enter('ghost-history') }
   el('go-home').onclick = () => enter('home')
   el('result-replay').onclick = () => void openPlayback(shown)
@@ -979,7 +991,7 @@ function bindResultControls(shown: Play) {
 }
 function repeatPlay(shown: Play) {
   if (shown.session.mode === 'ghost') {
-    if (shown.opponent) void rematch(shown.opponent)
+    if (shown.opponent) void rematch(shown.opponent, shown.session.ghost?.raceMode ?? 'cumulative')
     return
   }
   const plan = shown.session.practice
@@ -1493,6 +1505,8 @@ async function applySettings(next: Settings) {
 function settingsScreen() {
   const token = generation
   const timing = settings.timing ?? timingDefaults
+  const race = raceSettingsFrom(settings)
+  const raceKeys = Object.keys(raceDisplayLabels) as (keyof typeof raceDisplayLabels)[]
   const thresholds = ['fast', 'slow', 'slower', 'stall'] as const
   const priority = ['し', 'ち', 'つ', 'ふ', 'しゃ', 'ちゃ', 'ん', 'っ']
   const soundOptions = (id: 'correct' | 'miss', title: string) => {
@@ -1511,8 +1525,10 @@ function settingsScreen() {
         <div class="controls"><label>テーマ<select id="theme">${options([['light', 'ライト'], ['dark', 'ダーク'], ['system', '端末に合わせる']], settings.theme)}</select></label>
           <label>開始前のカウントダウン<select id="countdown">${options(Array.from({ length: 6 }, (_, i) =>
             [String(i), i === 0 ? '0秒（すぐ開始）' : i + '秒']), String(settings.countdown))}</select></label>
-          <label><input type="checkbox" id="live-setting" ${settings.live !== false ? 'checked' : ''}> プレー中の暫定成績を表示</label>
-          <label><input type="checkbox" id="ghost-details-setting" ${settings.ghostDetails !== false ? 'checked' : ''}> ゴースト対戦の詳細を表示</label></div>
+          <label><input type="checkbox" id="live-setting" ${settings.live !== false ? 'checked' : ''}> プレー中の暫定成績を表示</label></div>
+        <h3>ゴースト対戦</h3>
+        <div class="controls"><label>標準の対戦方式<select id="ghost-mode-setting">${options(Object.entries(raceModeLabels), race.mode)}</select></label>
+          ${raceKeys.map(key=>`<label><input type="checkbox" id="ghost-${key}-setting" ${race[key] ? 'checked' : ''}> ${raceDisplayLabels[key]}</label>`).join('')}</div>
         <h3>打鍵音</h3>${soundOptions('correct', '正打鍵音')}${soundOptions('miss', 'ミス音')}
         <h3>優先表示するローマ字</h3><div class="preference-grid">${romanOptions(priority)}</div>
         <details class="settings-row"><summary>その他の表記</summary>
@@ -1581,7 +1597,10 @@ function settingsScreen() {
       missSound: { enabled: el<HTMLInputElement>('miss-sound').checked, volume: volume('miss') },
       countdown: Number(el<HTMLSelectElement>('countdown').value),
       live: el<HTMLInputElement>('live-setting').checked,
-      ghostDetails: el<HTMLInputElement>('ghost-details-setting').checked,
+      ghostRace: {
+        mode: el<HTMLSelectElement>('ghost-mode-setting').value as RaceMode,
+        ...Object.fromEntries(raceKeys.map(key=>[key, el<HTMLInputElement>('ghost-'+key+'-setting').checked]))
+      } as RaceSettings,
       timing: {
         ...Object.fromEntries(thresholds.map(band => [band, el<HTMLInputElement>('threshold-' + band).valueAsNumber])),
         colors: Object.fromEntries(timingBands.map(band => [band, el<HTMLInputElement>('color-' + band).value]))
@@ -1592,7 +1611,11 @@ function settingsScreen() {
       notify('閾値は 0 ＜ 速い ≤ 1 ＜ 遅い ＜ かなり遅い ＜ 大きな停滞 の順に設定してください。')
       return
     }
-    void busy(async () => { await applySettings(next); return '設定を保存しました。' })
+    void busy(async () => {
+      await applySettings(next)
+      ghostRaceChoice = undefined
+      return '設定を保存しました。'
+    })
   }
   let append = false
   el<HTMLSelectElement>('deck-mode').onchange = event => {

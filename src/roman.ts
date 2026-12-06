@@ -144,3 +144,20 @@ export class RomanInput {
     return true
   }
 }
+
+// A route may resolve several kana at once. Keep the previous confirmed boundary for every skipped position.
+export function readingOffsets(graph: RomanGraph, display: string) {
+  const input = new RomanInput(graph)
+  const offsets = [0]
+  let previous = 0
+  for (let i = 0; i < display.length; i++) {
+    if (!input.push(display[i])) break
+    const confirmed = input.readingProgress
+    while (offsets.length < confirmed) offsets.push(previous)
+    if (offsets.length === confirmed) {
+      previous = i+1
+      offsets.push(previous)
+    }
+  }
+  return offsets
+}

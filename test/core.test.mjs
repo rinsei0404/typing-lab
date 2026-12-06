@@ -29,7 +29,8 @@ const {
   createStability, distribution, stallStats, createContext, BACKUP_VERSION, wordPace, makePlayback, loopTime, after, jump,
   buildMotion, createRollover, transition, concurrency, speedSeries, createOccurrences, prepareCloudPlay, decodeCloudPlay, cloudId, logLimit,
   createCompletion, eligibleForAuto, retryState, syncDefaults, extractGhost, ghostPrompts, ghostCode, ghostEligible,
-  raceClock, validateGhost, compareScore, matchOutcome, singlePlayBackup, isMeasuredMode
+  raceClock, validateGhost, compareScore, matchOutcome, singlePlayBackup, isMeasuredMode,
+  wordRaceClock, readingOffsets, roundResult, roundSummary, raceSettingsFrom
 } = await import(pathToFileURL(bundle))
 const graph = word => compileRoman(word)
 function type(word, input, preferences) {
@@ -219,6 +220,64 @@ test('競技4種目のゴーストスナップショット、初打鍵ミス、�
   }
 })
 
+
+test('ワード単位の時計は出題ごとにリセットし、初打鍵・ミス・停滞・末尾の状態を保つ', () => {
+  const { words } = extractGhost(ghostFixture('long'))
+  const [first, second] = words
+  const clock = wordRaceClock(first)
+  assert.deepEqual(clock(0), { reading:0,finished:false,missed:false })
+  assert.deepEqual(clock(1200), { reading:0,finished:false,missed:false })
+  assert.deepEqual(clock(1200.5), { reading:0,finished:false,missed:true })
+  assert.equal(clock(first.progress[0][0]).reading, first.progress[0][1])
+  assert.equal(clock(first.progress[1][0]-1).reading, first.progress[0][1])
+  assert.equal(clock(first.lastCorrectAt).finished, true)
+  assert.deepEqual(clock(first.lastCorrectAt+100000), { reading:first.units,finished:true,missed:false })
+
+  const reset = wordRaceClock(second)
+  assert.ok(second.displayAt > 1000)
+  assert.deepEqual(reset(0), { reading:0,finished:false,missed:false })
+  assert.equal(reset(second.firstAttemptAt-second.displayAt-0.001).missed, false)
+  assert.equal(reset(second.firstAttemptAt-second.displayAt).missed, true)
+  assert.equal(reset(second.lastCorrectAt-second.displayAt).reading, second.units)
+  const cumulative = raceClock(extractGhost(ghostFixture('long')))
+  assert.equal(cumulative(200).order,0)
+  assert.equal(cumulative(first.lastCorrectAt).order,1)
+})
+
+test('別のローマ字入力経路でも、確定した読みの位置だけを表示中の経路へ写す', t => {
+  const graph = compileRoman('しちつ')
+  assert.deepEqual(readingOffsets(graph,'sititu'),[0,2,4,6])
+  assert.deepEqual(readingOffsets(graph,'shichitsu'),[0,3,6,9])
+  const combined = compileRoman('しゃ')
+  assert.deepEqual(readingOffsets(combined,'sha'),[0,0,3])
+  assert.deepEqual(readingOffsets(combined,'silya'),[0,2,5])
+  const deck = prepareDeck(defaultDecks.long,{},'long')
+  const longest = deck.reduce((longest,prompt)=>prompt.graph.display[0].length > longest.graph.display[0].length ? prompt : longest)
+  const spelling = longest.graph.display[0]
+  const at = performance.now()
+  for (let i=0; i<100; i++) assert.equal(readingOffsets(longest.graph,spelling).at(-1),spelling.length)
+  t.diagnostic(spelling.length + ' letters projected 100 times in ' + (performance.now()-at).toFixed(1) + ' ms')
+})
+
+test('ラウンドの時間差と丸め、連勝・連敗、総合Scoreの独立性', () => {
+  const ghost = extractGhost(ghostFixture('long'))
+  const word = { ...ghost.words[0], displayAt:250.125, lastCorrectAt:1250.525 }
+  const round = ms => roundResult({ complete:true, displayAt:1.5, lastCorrectAt:1.5+ms },word)
+  const win = round(998.51), draw = round(1000.49), loss = round(1000.51)
+  assert.deepEqual(win,{ own:999,rival:1000,gap:-1,outcome:'win' })
+  assert.deepEqual(draw,{ own:1000,rival:1000,gap:0,outcome:'draw' })
+  assert.deepEqual(loss,{ own:1001,rival:1000,gap:1,outcome:'loss' })
+  assert.equal(roundResult({ complete:false, displayAt:0,lastCorrectAt:600 },word),null)
+  assert.deepEqual(roundSummary([win,win,draw,loss,loss,win,null]),{ win:3,loss:2,draw:1,streak:1,maxWin:2,maxLoss:2 })
+  assert.equal(roundSummary([win,win,draw]).streak,0)
+  const play = ghostFixture('long')
+  assert.equal(matchOutcome({...play.session,score:ghost.score-1},ghost),'loss')
+  assert.equal(roundSummary([win,win]).win,2)
+  assert.equal(raceSettingsFrom(defaults).mode,'word')
+  assert.deepEqual(raceSettingsFrom({...defaults,ghostDetails:false}),
+    { mode:'word',cursor:false,underline:false,miss:false,rounds:false,bars:true })
+})
+
 test('同じ読みの別経路とScore丸め、棄権・対戦専用バックアップ', () => {
   const short = new RomanInput(compileRoman('しん'))
   const long = new RomanInput(compileRoman('しん', { 'し': 'shi' }))
@@ -249,15 +308,25 @@ test('同じ読みの別経路とScore丸め、棄権・対戦専用バックア
   const json = singlePlayBackup(race)
   assert.deepEqual(JSON.parse(json).plays, [])
   assert.deepEqual(parseBackup(json), [race])
+  for (const raceMode of ['word','cumulative']) {
+    race.session.ghost.raceMode = raceMode
+    const [restored] = parseBackup(singlePlayBackup(race))
+    assert.equal(restored.session.ghost.raceMode,raceMode)
+    assert.equal(restored.session.score,race.session.score)
+    assert.equal(restored.session.anwpm,race.session.anwpm)
+    assert.equal(restored.session.nAccuracy,race.session.nAccuracy)
+  }
+  const forgedMode = JSON.parse(json)
+  forgedMode.ghostPlays[0].session.ghost.raceMode = 'unexpected'
+  assert.throws(() => parseBackup(JSON.stringify(forgedMode)), /形式/)
   const tampered = JSON.parse(json)
   tampered.ghostPlays[0].session.ghost.outcome = 'forfeit'
   assert.throws(() => parseBackup(JSON.stringify(tampered)), /形式/)
 })
 
 
-async function legacyGhostSource(revision) {
+async function legacyGhostSource(revision, modules = ['play','words','types','cloud-format']) {
   const git = promisify(execFile)
-  const modules = ['play','words','types','cloud-format']
   const { outputFiles } = await build({ stdin: { contents: modules.map(m => "export * from './src/" + m + "'").join('\n') },
     write: false, bundle: true, platform: 'node', format: 'esm',
     plugins: [{ name: 'release-commit', setup(builder) {
@@ -273,6 +342,28 @@ async function legacyGhostSource(revision) {
   })
   return import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'))
 }
+
+test('公開済みv0.6.2が生成した共有形式v1を両方の時計で再生', {
+  skip: process.env.TYPING_LAB_TEST_RELEASE_HISTORY !== '1'
+}, async () => {
+  const previous = await legacyGhostSource('dbe4d0b',['play','words','types','ghost'])
+  const old = ghostFixture('long',undefined,previous)
+  assert.equal(old.session.gameVersion,'0.6.2')
+  const snapshot = previous.extractGhost(old)
+  const decoded = validateGhost(JSON.parse(JSON.stringify(snapshot)))
+  assert.deepEqual(decoded,snapshot)
+  const originalClock = previous.raceClock(snapshot)
+  const maintainedClock = raceClock(decoded)
+  for (const word of decoded.words) {
+    const original = originalClock(word.firstAttemptAt)
+    const maintained = maintainedClock(word.firstAttemptAt)
+    assert.equal(original.order,maintained.order)
+    assert.equal(original.total,maintained.total)
+    const restarted = wordRaceClock(word)
+    assert.equal(restarted(0).reading,0)
+    assert.equal(restarted(word.lastCorrectAt-word.displayAt).reading,word.units)
+  }
+})
 
 test('PostgreSQLのゴースト発行・認証・権限・期限・解除・元記録削除・取得制限', async t => {
   const db = await localCloudDatabase()

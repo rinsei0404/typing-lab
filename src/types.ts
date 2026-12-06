@@ -1,6 +1,6 @@
-import type { GhostMatch, GhostOpponent } from './ghost'
+import type { GhostMatch, GhostOpponent, RaceSettings } from './ghost'
 
-export const GAME_VERSION = '0.6.2'
+export const GAME_VERSION = '0.6.2.1'
 export const SCORE_VERSION = '2'
 export const ROMAN_VERSION = '1'
 export const TARGET = 300
@@ -41,6 +41,7 @@ export type Settings = {
   preferences: Record<string, string>
   live?: boolean
   ghostDetails?: boolean
+  ghostRace?: RaceSettings
   timing?: TimingScale
 }
 export const defaults: Settings = {

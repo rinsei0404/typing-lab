@@ -1,6 +1,6 @@
 import type { Session } from './types'
-import { displayGhostCode, ghostCode, ghostEligible, validateGhost, validateGhostSummary,
-  type GhostOpponent, type GhostSummary } from './ghost'
+import { displayGhostCode, ghostCode, ghostEligible, isRaceMode, raceModeLabels, validateGhost, validateGhostSummary,
+  type GhostOpponent, type GhostSummary, type RaceMode } from './ghost'
 import { esc, empty, head, metric, num, options, percent, table } from './view'
 import { modeLabels } from './words'
 
@@ -11,7 +11,8 @@ type Lobby = {
   cloud: boolean; signedIn: boolean; choice: GhostChoice | null; code: string
   preview: boolean; previewed: () => void
   remember: (code: string)=>void; login: ()=>void; history: ()=>void; local: ()=>Promise<Session[]>
-  choose: (id: string)=>void; start: (ghost: GhostOpponent,code?: string)=>void
+  mode: RaceMode; chooseMode: (mode: RaceMode)=>void
+  choose: (id: string)=>void; start: (ghost: GhostOpponent,mode: RaceMode,code?: string)=>void
   fetch: (code: string,download: boolean,signal: AbortSignal)=>Promise<unknown>
   list: (signal: AbortSignal)=>Promise<unknown>; revoke: (id: string,signal: AbortSignal)=>Promise<void>
 }
@@ -60,6 +61,7 @@ export function renderGhostLobby(root: HTMLElement, hooks: Lobby) {
   let shown: {summary:GhostSummary;code:string} | null=null
   let busy=false
   root.innerHTML=head('ゴースト対戦','保存した競技の問題順で、過去の自分や友達と対戦できます。')+
+    '<div class="controls"><label>対戦方式<select id="ghost-race-mode">'+options(Object.entries(raceModeLabels),hooks.mode)+'</select></label></div>'+
     '<section class="panel"><h2>対戦コード</h2><form id="ghost-code-form" class="controls">'+
     '<label>対戦コード<input id="ghost-code" autocomplete="off" autocapitalize="characters" maxlength="64" value="'+esc(hooks.code)+'"></label>'+
     '<button>対戦相手を確認</button></form>'+
@@ -89,6 +91,9 @@ export function renderGhostLobby(root: HTMLElement, hooks: Lobby) {
     ])) : empty('有効な共有はありません。')
   }
   const input=el<HTMLInputElement>('ghost-code')
+  const selectMode=el<HTMLSelectElement>('ghost-race-mode')
+  function chosenMode() { return isRaceMode(selectMode.value) ? selectMode.value : hooks.mode }
+  selectMode.onchange=()=>hooks.chooseMode(chosenMode())
   el('ghost-login')?.addEventListener('click',hooks.login)
   el('ghost-history-open').onclick=hooks.history
   el('ghost-shares-load')?.addEventListener('click',()=>void run(loadShares))
@@ -137,12 +142,13 @@ export function renderGhostLobby(root: HTMLElement, hooks: Lobby) {
     const btn=(event.target as HTMLElement).closest<HTMLButtonElement>('button')
     if (!btn || busy) return
     if (btn.dataset.ownGhost) { hooks.choose(btn.dataset.ownGhost); return }
-    if (btn.id==='ghost-start-local' && hooks.choice) { hooks.start(hooks.choice.opponent); return }
+    if (btn.id==='ghost-start-local' && hooks.choice) { hooks.start(hooks.choice.opponent,chosenMode()); return }
     if (btn.id==='ghost-start-shared' && shown) {
       const selection=shown
+      const mode=chosenMode()
       void run(async()=>{
         const result=decodeGhostShare(await hooks.fetch(selection.code,true,page.signal),selection.summary)
-        if (!page.signal.aborted && shown===selection) hooks.start(result,selection.code)
+        if (!page.signal.aborted && shown===selection) hooks.start(result,mode,selection.code)
       })
     }
     if (btn.id==='ghost-issue' && hooks.choice) void run(async()=>{
