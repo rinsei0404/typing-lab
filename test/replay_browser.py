@@ -139,7 +139,7 @@ def apply_settings(page):
 def check_practice(page, folder):
     def fastest():
         return page.evaluate("""() => new Promise((resolve, reject) => {
-          const open = indexedDB.open('typing-lab-v04', 6);
+          const open = indexedDB.open('typing-lab-v04', 7);
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const db = open.result;

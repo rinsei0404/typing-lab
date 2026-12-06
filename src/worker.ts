@@ -6,6 +6,7 @@ import { practiceReport, recentPracticePlays, weaknessReport } from './practice-
 import type { AnalysisScope, Play, PlayStatus, QuestionMode } from './types'
 import type { Owner } from './sync-types'
 import { createCompletion } from './completion'
+import { extractGhost } from './ghost'
 import { createStability } from './stability'
 import { createRollover } from './motion'
 import { createOccurrences, type OccurrenceQuery, type WordScene } from './occurrences'
@@ -26,6 +27,7 @@ type Work =
   | { type: 'practice-report'; play: Play }
   | { type: 'export' }
   | { type: 'import'; file: File }
+  | { type: 'ghost-extract' | 'ghost-pack'; play: Play }
   | { type: 'cloud-prepare'; id: string }
   | { type: 'cloud-decode'; id: string; metadata: CloudMetadata; file: Blob }
 
@@ -36,6 +38,11 @@ scope.onmessage = async (message: MessageEvent<Job>) => {
   const job = message.data
   useOwner(job.owner ?? null)
   try {
+    if (job.type === 'ghost-extract' || job.type === 'ghost-pack') {
+      const data = extractGhost(job.play)
+      scope.postMessage({ result: job.type === 'ghost-pack' ? {data, packed:await prepareCloudPlay(job.play)} : data })
+      return
+    }
     if (job.type === 'cloud-prepare') {
       const session = await getSession(job.id)
       if (!session) throw new Error('この端末にプレー記録がありません。')
@@ -52,11 +59,19 @@ scope.onmessage = async (message: MessageEvent<Job>) => {
     }
     if (job.type === 'export') {
       const chunks: string[] = ['{"format":"' + BACKUP_FORMAT + '","version":' + BACKUP_VERSION + ',"plays":[']
-      await visitPlays(0, Number.MAX_SAFE_INTEGER, (play, i) => {
-        if (i) chunks.push(',')
-        chunks.push(JSON.stringify(play))
-      })
-      chunks.push(']}')
+      const races: string[] = []
+      await visitPlays(0, Number.MAX_SAFE_INTEGER, play => {
+        const target = play.session.mode === 'ghost' ? races : chunks
+        if (target.length > (target === chunks ? 1 : 0)) target.push(',')
+        target.push(JSON.stringify(play))
+      },undefined,'all',true)
+      chunks.push(']')
+      if (races.length) {
+        chunks.push(',"ghostPlays":[')
+        for (const part of races) chunks.push(part)
+        chunks.push(']')
+      }
+      chunks.push('}')
       scope.postMessage({ result: new Blob(chunks, { type: 'application/json;charset=utf-8' }) })
       return
     }

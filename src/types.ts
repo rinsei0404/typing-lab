@@ -1,4 +1,6 @@
-export const GAME_VERSION = '0.6.1'
+import type { GhostMatch, GhostOpponent } from './ghost'
+
+export const GAME_VERSION = '0.6.2'
 export const SCORE_VERSION = '2'
 export const ROMAN_VERSION = '1'
 export const TARGET = 300
@@ -14,9 +16,10 @@ export const timingDefaults: TimingScale = {
   colors: { fast: '#4ab0b0', normal: '#89958d', slow: '#f0b544', slower: '#ed784d', stall: '#d35085' }
 }
 
-export const playModes = ['competition', 'custom', 'practice'] as const
+export const playModes = ['competition', 'custom', 'practice', 'ghost'] as const
 export type PlayMode = typeof playModes[number]
-export type AnalysisScope = PlayMode | 'measured'
+export type AnalysisScope = PlayMode | 'measured' | 'withGhost'
+export const isMeasuredMode = (mode: PlayMode) => mode === 'competition' || mode === 'custom'
 export const questionModes = ['words', 'simple', 'short', 'long'] as const
 export type QuestionMode = typeof questionModes[number]
 export const competitionCounts: Record<QuestionMode, number> = { words: 30, simple: 15, short: 10, long: 2 }
@@ -37,6 +40,7 @@ export type Settings = {
   countdown: number
   preferences: Record<string, string>
   live?: boolean
+  ghostDetails?: boolean
   timing?: TimingScale
 }
 export const defaults: Settings = {
@@ -62,6 +66,7 @@ export type Session = Metrics & {
   paceTarget: number | null
   reason: 'target' | 'escape' | 'focus' | 'pool'
   interruption?: Interruption
+  ghost?: GhostMatch
   elapsed: number | null; n: number; k: number; m: number
   gameVersion: string; scoreVersion: string | null; romanVersion: string; settings: Settings
   start: number | null; end: number; timeOrigin: number; focus: FocusMark[]
@@ -91,5 +96,5 @@ export type KeyEvent = KeyInput & {
   path: string | null; downId: string | null; input: string | null
   displayTail?: string; normalized?: number
 }
-export type Play = { session: Session; words: Word[]; results: WordResult[]; events: KeyEvent[] }
+export type Play = { session: Session; words: Word[]; results: WordResult[]; events: KeyEvent[]; opponent?: GhostOpponent }
 export type Fastest = { wordId: string; elapsed: number; m: number; sessionId: string; scoreVersion: string }

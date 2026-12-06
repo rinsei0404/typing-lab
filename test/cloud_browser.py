@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -35,6 +36,7 @@ class MockCloud:
         self.records = {}
         self.files = {}
         self.markers = {}
+        self.ghosts = {}
         self.revision = 0
         self.cursors = []
         self.failed_cursor = None
@@ -118,6 +120,43 @@ class MockCloud:
             name = path.rsplit("typing_lab_", 1)[1]
             key = (uid, body.get("p_id"))
             row = self.records.get(key)
+            if name.startswith("ghost_"):
+                assert not parsed.query and not parsed.fragment and not req.headers.get("referer")
+            if name == "ghost_issue":
+                assert set(body) == {"p_id", "p_raw_sha", "p_ttl", "p_timings"}
+                if self.fail == "ghost_issue_limited":
+                    self.fail = None
+                    return reply({"error": "limited"})
+                assert row["row"]["state"] == "ready" and row["manifest"]["raw_sha256"] == body["p_raw_sha"]
+                assert "p_timings" in body and all(set(w) == {"progress", "misses"} for w in body["p_timings"])
+                session = row["session"]
+                words = {w["id"]: w for w in row["words"]}
+                copy = {k: session[k] for k in ("discipline", "date", "elapsed", "score", "anwpm", "nwpm", "nAccuracy", "m")}
+                copy.update(version=1, words=[])
+                for result, timing in zip(row["results"], body["p_timings"], strict=True):
+                    word = words[result["wordId"]]
+                    copy["words"].append(dict(**{k: word[k] for k in ("text", "reading", "version", "min")},
+                                             units=len(word["reading"]), k=result["k"], m=result["m"],
+                                             **{k: result[k] - session["start"] for k in ("displayAt", "firstAttemptAt", "lastCorrectAt")}, **timing))
+                code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(12))
+                summary = {k: copy[k] for k in ("discipline", "date", "score", "anwpm", "nAccuracy")}
+                summary.update(id=secrets.token_hex(16), count=len(copy["words"]),
+                               name=self.profiles.get(uid, "テストプレーヤー"), expiresAt=None if body["p_ttl"] == "forever" else "2099-01-01T00:00:00Z")
+                self.ghosts[code] = dict(code=code, key=key, summary=summary, data=copy)
+                return reply(dict(code=code, summary=summary))
+            if name == "ghost_list":
+                return reply([dict(code=g["code"],summary=g["summary"]) for g in self.ghosts.values() if g["key"][0] == uid])
+            if name == "ghost_fetch":
+                assert set(body) == {"p_code", "p_download"}
+                g = self.ghosts.get(body["p_code"])
+                expiry = g["summary"]["expiresAt"] if g else None
+                if (not g or self.records.get(g["key"], {}).get("row", {}).get("state") != "ready" or
+                        (expiry and datetime.fromisoformat(expiry) <= datetime.now(timezone.utc))):
+                    return reply({"error": "unavailable"})
+                return reply(dict(summary=g["summary"], data=g["data"]) if body["p_download"] else dict(summary=g["summary"]))
+            if name == "ghost_revoke":
+                self.ghosts = {k:g for k,g in self.ghosts.items() if not (g["key"][0] == uid and g["summary"]["id"] == body["p_id"])}
+                return reply(None, 204)
             if name == "list_plays":
                 rows = [r["row"] for (owner, _), r in self.records.items() if owner == uid]
                 return reply({"rows": rows[body["p_offset"]:body["p_offset"]+25], "total": len(rows),

@@ -7,7 +7,7 @@ import { empty, esc, labelKey, metric, num, percent, table, unit } from './view'
 import { modeLabels } from './words'
 import type { PlayMode } from './types'
 
-export const playModeLabels: Record<PlayMode, string> = { competition: '競技', custom: 'カスタム', practice: '練習' }
+export const playModeLabels: Record<PlayMode, string> = { competition: '競技', custom: 'カスタム', practice: '練習', ghost:'対戦' }
 const rollText = (value: boolean | null) => value === null ? '未計測' : value ? 'あり' : 'なし'
 const date = (ms: number) => esc(new Date(ms).toLocaleString('ja-JP'))
 

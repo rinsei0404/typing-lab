@@ -304,6 +304,68 @@ def permissions_and_pages(db):
     print(f"PASS paged and owner-scoped feed {sizes}, internal authorization and account cascade")
 
 
+
+def ghost_issue_rate(db):
+    db.run((MIGRATIONS / "202612020003_typing_lab_ghosts.sql").read_text(encoding="utf8"))
+    source = play_id(862001)
+    session = dict(id=source, date=1000, mode="competition", status="complete", discipline="long",
+                   gameVersion="0.6.1", competitionVersion="1", romanVersion="1", scoreVersion="2",
+                   goal=dict(unit="questions", value=2), sources=[dict(mode="long", version="fixture", standard=True)],
+                   start=1000.25, elapsed=600.0, score=100, anwpm=100, nwpm=200, nAccuracy=1, m=0)
+    words = [dict(id=f"word:{i}", text=str(i), reading="あい", min=2, version="fixture", questionMode="long") for i in range(2)]
+    results = [dict(sessionId=source, wordId=w["id"], order=i, n=2, k=2, m=0, complete=True,
+                    displayAt=1000.25+300*i, firstAttemptAt=1100.25+300*i, lastCorrectAt=1300.25+300*i)
+               for i,w in enumerate(words)]
+    manifest = dict(raw_sha256="e"*64,meta_sha256="b"*64,format_version=1,raw_bytes=140,event_count=8)
+    fields = ",".join(literal(json.dumps(value)) for value in (session,words,results,manifest))
+    assert db.run(f"select public.typing_lab_prepare_play('{source}',{fields});", A) == "pending"
+    db.run(insert_object(A,source), A)
+    db.run(finish(source), A)
+
+    timing = [dict(progress=[[100+300*i,1],[300+300*i,2]],misses=[]) for i in range(2)]
+    tampered = [{**timing[0], "key":"unexpected"}, timing[1]]
+
+    def issue(owner=A, id=source, ttl="7d", payload=timing, actor=""):
+        args = f"'{id}','{manifest['raw_sha256']}',{literal(ttl)},{literal(json.dumps(payload))}"
+        return json.loads(db.run(f"select public.typing_lab_ghost_issue({args});", owner, actor=actor))
+
+    assert issue(id=play_id(862002)) == {"error":"source-unavailable"}
+    assert issue(ttl="invalid") == {"error":"invalid-issue"}
+    for _ in range(29):
+        assert issue(payload=tampered) == {"error":"invalid-issue"}
+
+    # A queued valid request and a second connection compete for the final admission.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        with db.gate():
+            primary = pool.submit(db.run, f"begin; select typing_lab_internal.lock_owner('{A}'); "
+                                  f"select pg_advisory_xact_lock({GATE}); commit;", actor="ghost-rate-holder")
+            db.waiting("ghost-rate-holder")
+            first = pool.submit(issue, actor="ghost-rate-first")
+            second = pool.submit(issue, actor="ghost-rate-second")
+            db.waiting("ghost-rate-first")
+            db.waiting("ghost-rate-second")
+            assert issue(C) == {"error":"source-unavailable"}
+        primary.result()
+        packets = [first.result(), second.result()]
+    assert sum("code" in packet for packet in packets) == 1, packets
+    assert {"error":"limited"} in packets
+    assert issue(payload=tampered) == {"error":"limited"}
+    assert db.run(f"select hits from public.typing_lab_ghost_rate where user_id='{A}' and action='issue';") == "33"
+    assert db.run(f"select hits from public.typing_lab_ghost_rate where user_id='{C}' and action='issue';") == "1"
+    db.run(f"update public.typing_lab_ghost_rate set since=now()-interval '24 hours 1 second' where user_id='{A}' and action='issue';")
+    assert "code" in issue()
+    assert db.run(f"select hits from public.typing_lab_ghost_rate where user_id='{A}' and action='issue';") == "1"
+    print("PASS ghost issue: rejected requests charged, last admission atomic on separate connections, per-account isolation, 24-hour reset")
+    share = next(packet["summary"]["id"] for packet in packets if "code" in packet)
+    db.run(f"update public.typing_lab_ghost_shares set expires_at=now()-interval '1 second' where id='{share}';")
+    maintenance = (ROOT/"supabase"/"maintenance"/"purge_expired_ghost_payloads.sql").read_text(encoding="utf8")
+    assert db.run(maintenance) == "1"
+    assert db.run(maintenance) == "0"
+    assert db.run("select count(*) from public.typing_lab_ghost_shares where payload is not null;") == "1"
+    retained = db.run(f"select pg_column_size(g) from public.typing_lab_ghost_shares g where id='{share}' and payload is null;")
+    print(f"PASS admin expiry cleanup: active row unaffected, expired code retained ({retained} B row excluding indexes)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bin", type=Path, default=Path(shutil.which("initdb") or "initdb").parent)
@@ -332,6 +394,7 @@ def main():
             deletion(db, alias, source, args.before)
             if not args.before:
                 permissions_and_pages(db)
+                ghost_issue_rate(db)
         finally:
             subprocess.run([*ctl,"-m","fast","stop"],stdout=subprocess.DEVNULL,check=True)
 

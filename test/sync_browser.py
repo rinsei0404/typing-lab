@@ -43,7 +43,7 @@ def interrupted(page, key='@'):
 
 def collection_count(page, stores, owner=A):
     return page.evaluate("""({stores, owner}) => new Promise((resolve, reject) => {
-      const open = indexedDB.open('typing-lab-v04' + (owner ? ':account:' + owner : ''), 6);
+      const open = indexedDB.open('typing-lab-v04' + (owner ? ':account:' + owner : ''), 7);
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const db = open.result, counts = {};
@@ -59,7 +59,7 @@ def collection_count(page, stores, owner=A):
 
 def feed_snapshot(page, owner):
     return page.evaluate("""id => new Promise((resolve,reject) => {
-      const open = indexedDB.open('typing-lab-v04:account:' + id,6);
+      const open = indexedDB.open('typing-lab-v04:account:' + id,7);
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const db=open.result, tx=db.transaction(['prefs','cloudCatalog']);
@@ -181,7 +181,7 @@ def check_checkpoint(browser, url, folder):
         page.keyboard.press(page.locator('#current').inner_text())
     page.keyboard.down(page.locator('#current').inner_text())
     page.evaluate("""() => {
-      const open = indexedDB.open('typing-lab-v04', 6);
+      const open = indexedDB.open('typing-lab-v04', 7);
       open.onsuccess = () => {
         const db = open.result;
         const check = () => {

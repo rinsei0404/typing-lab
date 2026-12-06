@@ -1,6 +1,7 @@
 import { cloudPageSize, type CloudList, type CloudRow } from './cloud-api'
 import type { AccountClient, AccountIdentity, EmailLink } from './cloud-auth'
 import type { CloudMetadata, CloudPrepared } from './cloud-format'
+import { ghostEligible } from './ghost'
 import { playModeLabels } from './research-view'
 import type { Play, Session } from './types'
 import { empty, esc, metric, num, table } from './view'
@@ -15,6 +16,8 @@ type Hooks = {
   decode: (id: string, metadata: CloudMetadata, file: Blob) => Promise<Play>;
   replay: (play: Play, account: string) => void;
   export: (play: Play) => void;
+  ghost: (play: Play, id: string) => void;
+  ghostLocal: (id: string) => Promise<void>;
 }
 
 const stateLabels = { pending: '保存途中', ready: '保存済み', deleting: '削除途中' }
@@ -43,7 +46,8 @@ export function renderAccount(root: HTMLElement, account: AccountClient | undefi
 
   const remoteRows = (rows: CloudRow[]) => table(['プレー日時', 'モード', '参考 Score', '状態', '操作'], rows.map(row => [
     esc(day(row.played_ms)), esc(labelMode(row.mode, row.discipline)), num(row.score), stateLabels[row.state],
-    (row.state === 'ready' ? action('replay', '再生', row.id) + ' ' + action('export', 'JSON', row.id) :
+    (row.state === 'ready' ? action('replay', '再生', row.id) + ' ' + action('export', 'JSON', row.id) +
+      (row.mode === 'competition' && row.status === 'complete' && row.discipline ? ' ' + action('ghost', 'ゴーストを作成', row.id) : '') :
       row.state === 'pending' && cloud?.cloud_enabled ? action('upload', '保存を再試行', row.source_id) : '') + ' ' +
       action('delete', row.state === 'deleting' ? '削除を再試行' : 'クラウドから削除', row.id)
   ]))
@@ -73,7 +77,8 @@ export function renderAccount(root: HTMLElement, account: AccountClient | undefi
       ${paging('cloud', cloudOffset, cloud.rows.length, cloud.total)}
       <h3>この端末のゲスト記録</h3>${!local ? empty('端末の記録を読み込み中…') : !local.rows.length ? empty('端末にプレーがありません。') :
         table(['プレー日時', 'モード', 'Score', '操作'], local.rows.map(s => [esc(day(s.date)), esc(labelMode(s.mode, s.discipline)), num(s.score),
-          cloud?.cloud_enabled ? action('upload', 'このプレーをクラウドへ保存', s.id) : 'クラウド保存は無効']))}
+          (cloud?.cloud_enabled ? action('upload', 'このプレーをクラウドへ保存', s.id) : 'クラウド保存は無効') +
+          (ghostEligible(s) ? ' ' + action('ghost-local', 'ゴーストを作成', s.id) : '')]))}
       ${local ? paging('local', localOffset, local.rows.length, local.total) : ''}` : empty('一覧を更新すると保存状態を確認できます。')}</section>` : ''
     root.innerHTML = `<div class="controls">${action('home', 'ローカル保存で遊ぶ')}</div>
       <p id="cloud-message" ${failed ? 'class="danger" role="alert"' : 'role="status"'}>${esc(status || (busy ? '処理中…' : ''))}</p>
@@ -210,11 +215,13 @@ export function renderAccount(root: HTMLElement, account: AccountClient | undefi
       else await remove()
       hooks.sync?.(); await loadCloud(owner.id); return 'クラウドから削除しました。'
     })
-    if (name === 'replay' || name === 'export') void run(async () => {
+    if (name === 'ghost-local') { void run(() => hooks.ghostLocal(id)); return }
+    if (name === 'replay' || name === 'export' || name === 'ghost') void run(async () => {
       const { metadata, file } = await (await account.api(owner.id, screen.signal)).get(id)
       const play = await hooks.decode(id, metadata, file)
       if (identity?.id !== owner.id || screen.signal.aborted) return
       if (name === 'replay') hooks.replay(play, owner.id)
+      else if (name === 'ghost') hooks.ghost(play, id)
       else { hooks.export(play); return 'バックアップ JSON を出力しました。' }
     }, 'ログを取得して検証中…')
   }

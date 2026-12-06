@@ -66,7 +66,7 @@ export function renderSyncPanel(root: HTMLElement, auth: AccountClient, engine: 
     const queued = new Set(current.queue.filter(isPending).map(row=>row.id))
     const sessions = await sessionsIn(start ? new Date(start+'T00:00:00').getTime() : 0,
       end ? new Date(end+'T23:59:59.999').getTime() : Number.MAX_SAFE_INTEGER,undefined,source)
-    const result = await Promise.all(sessions.filter(row=>(include || row.status === 'complete') &&
+    const result = await Promise.all(sessions.filter(row=>row.mode !== 'ghost' && (include || row.status === 'complete') &&
       (mode === 'all' || row.mode === mode || row.discipline === mode)).reverse().map(async row=>{
       const item = queueItem(await cloudId(row.id),row.id,source)
       const server = remote.get(item.id)

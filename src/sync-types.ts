@@ -17,7 +17,7 @@ export type SyncFeed = { rows: RemotePlay[]; consent: boolean; ready: number; by
 export type SyncMeta = { cursor: number; consent: boolean; ready: number; bytes: number; syncedAt?: number }
 export const emptySync: SyncMeta = { cursor: 0, consent: false, ready: 0, bytes: 0 }
 export function eligibleForAuto(session: Session, options: SyncOptions) {
-  return options.autoSave && (options.practice || session.mode !== 'practice') &&
+  return session.mode !== 'ghost' && options.autoSave && (options.practice || session.mode !== 'practice') &&
     (session.status === 'complete' || (options.interrupted && session.k + session.m > 0))
 }
 export function retryState(tries: number, temporary: boolean, now: number) {

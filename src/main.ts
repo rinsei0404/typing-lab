@@ -1,10 +1,13 @@
 import type { Analysis, ContextReport } from './analysis'
 import type { StabilityReport } from './stability'
 import { renderContext, renderStability } from './stability-view'
-import { BACKUP_FORMAT, BACKUP_VERSION, csv } from './backup'
+import { BACKUP_FORMAT, BACKUP_VERSION, csv, singlePlayBackup } from './backup'
 import { currentOwner, useOwner, saveDraft, recoverDrafts, deleteLocal, clearRecords, getPlay, getSession, localCloudPage, openDB, personalBest, pref, savePlay, savePref, sessionsIn, settingsFromDB } from './db'
 import { getCloudAuth, takeEmailLink } from './cloud-auth'
 import { renderAccount } from './cloud-view'
+import { decodeGhostShare, renderGhostLobby, type GhostTTL } from './ghost-view'
+import { ghostEligible, ghostPrompts, GHOST_MAX_BYTES, matchOutcome, type GhostData, type GhostOpponent } from './ghost'
+import { attachRaceLane, ghostHistoryTable, ghostResultHTML, raceLane } from './race-view'
 import { cloudId, type CloudPrepared } from './cloud-format'
 import { createSync } from './sync'
 import { renderSyncPanel } from './sync-view'
@@ -38,9 +41,15 @@ import type { Job } from './worker'
 declare const __WORKER_SOURCE__: string
 const screen = el('screen')
 const nav = document.querySelector('nav')!
-type Page = 'home' | 'practice' | 'play' | 'result' | 'history' | 'keys' | 'grams' | 'words' | 'stability' | 'rollover' | 'settings' | 'playback' | 'account' | 'completion'
+type Page = 'home' | 'practice' | 'play' | 'result' | 'history' | 'keys' | 'grams' | 'words' | 'stability' | 'rollover' | 'settings' | 'playback' | 'account' | 'completion' | 'ghost' | 'ghost-history'
 let page: Page = 'home'
 let emailLink = takeEmailLink()
+let ghostCodeInput = takeGhostCode()
+let ghostLinkPending = Boolean(ghostCodeInput)
+let ghostLoginReturn = false
+let ghostSource: {record:Play; opponent:GhostOpponent; storedId?:string} | null = null
+let ticket: {id:string;code:string} | null = null
+let ghostHistoryFilter = ''
 let settings: Settings = structuredClone(defaults)
 let rawDecks: Record<QuestionMode, unknown> = defaultDecks
 let deck: Prompt[] = []
@@ -135,6 +144,7 @@ function enter(next: Page) {
   disposeReplay?.()
   disposeReplay = null
   window.scrollTo(0, 0)
+  if (page === 'account' && next !== 'account') ghostLoginReturn = false
   page = next
   for (const a of nav.querySelectorAll('a')) {
     if (a.dataset.nav === next) a.setAttribute('aria-current', 'page')
@@ -146,6 +156,8 @@ function enter(next: Page) {
   else if (next === 'keys' || next === 'grams' || next === 'words' || next === 'stability' || next === 'rollover') analysisScreen(next)
   else if (next === 'settings') settingsScreen()
   else if (next === 'account') accountScreen()
+  else if (next === 'ghost') ghostScreen()
+  else if (next === 'ghost-history') ghostHistoryScreen()
   else if (next === 'completion') completionScreen()
   else if (next === 'result') resultScreen()
 }
@@ -181,6 +193,14 @@ function accountScreen() {
     sync: () => engine?.wake(true),
     decode: (id, metadata, file) => runJob<Play>({ type: 'cloud-decode', id, metadata, file }, true),
     replay: (record, account) => void openPlayback(record, {}, account),
+    ghost: (record,id) => void chooseGhost(record,id),
+    ghostLocal: async id => {
+      const owner = currentOwner(), token = generation
+      const s = await getSession(id, null)
+      if (!s) return
+      const record = await getPlay(s, null)
+      if (owner === currentOwner() && token === generation) await chooseGhost(record)
+    },
     export: record => download('typing-lab-cloud-backup.json', JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION,
       plays: [record] }), 'application/json')
   })
@@ -195,10 +215,158 @@ document.querySelector('.top')!.addEventListener('click', (event) => {
   enter(a.dataset.nav as Page)
 })
 window.addEventListener('hashchange', () => {
+  if (location.hash.startsWith('#ghost=')) {
+    ghostCodeInput = takeGhostCode()
+    ghostLinkPending = Boolean(ghostCodeInput)
+    enter('ghost')
+    return
+  }
   if (!location.hash.startsWith('#account&')) return
   emailLink = takeEmailLink()
   enter('account')
 })
+function takeGhostCode() {
+  const fragment=location.hash
+  if (!fragment.startsWith('#ghost=')) return ''
+  history.replaceState(history.state,'',location.pathname+location.search)
+  try { return decodeURIComponent(fragment.slice(7)).slice(0,64) } catch { return '' }
+}
+function ghostAccount(signal?: AbortSignal) {
+  const owner=currentOwner()
+  if (!owner || !startupAuth) throw new Error('この操作にはログインが必要です。')
+  return startupAuth.api(owner,signal)
+}
+function ghostScreen() {
+  const owner=currentOwner()
+  const choice=ghostSource
+  disposeReplay=renderGhostLobby(screen,{
+    cloud:!!startupAuth,signedIn:!!owner,code:ghostCodeInput,
+    choice:choice ? {opponent:choice.opponent,issue:(ttl,signal)=>issueGhost(choice,ttl,signal)} : null,
+    preview: ready && ghostLinkPending, previewed: () => { ghostLinkPending = false },
+    remember: code => { ghostCodeInput = code; ghostLinkPending = false },
+    login: () => { ghostLoginReturn = true; enter('account') }, history: () => enter('ghost-history'),
+    local:()=>sessionsIn(0,Number.MAX_SAFE_INTEGER,'competition',owner),
+    choose:id=>void chooseGhost(id),start:startGhost,
+    fetch:async (code,download,signal)=>(await ghostAccount(signal)).ghostFetch(code,download),
+    list:async signal=>(await ghostAccount(signal)).ghostList(),
+    revoke:async (id,signal)=>(await ghostAccount(signal)).ghostRevoke(id)
+  })
+}
+async function chooseGhost(source: Play | string, storedId?: string) {
+  const token=generation
+  const owner=currentOwner()
+  try {
+    const session=typeof source==='string' ? await getSession(source,owner) : source.session
+    if (!session || !ghostEligible(session)) throw new Error('ゴーストにできるのは現在の競技方式で完走した記録です。')
+    const record=typeof source==='string' ? await getPlay(session,owner) : source
+    const data=await runJob<GhostData>({type:'ghost-extract',play:record},true)
+    if (token!==generation || owner!==currentOwner()) return
+    ghostSource={record,storedId,opponent:{id:'local:'+record.session.id,name:'過去の自分',origin:'local',data}}
+    enter('ghost')
+    el('ghost-source-panel')?.scrollIntoView({block:'nearest'})
+  } catch(error) { if (token===generation) notify(message(error)) }
+}
+async function issueGhost(choice: NonNullable<typeof ghostSource>, ttl: GhostTTL, signal: AbortSignal) {
+  const owner=currentOwner()
+  const api=await ghostAccount(signal)
+  const timings=choice.opponent.data.words.map(({progress,misses})=>({progress,misses}))
+  if (new TextEncoder().encode(JSON.stringify(timings)).byteLength>GHOST_MAX_BYTES)
+    throw new Error('この記録は共有データの上限を超えています。')
+  const id=choice.storedId ?? await cloudId(choice.record.session.id)
+  const { packed }=await runJob<{packed:CloudPrepared}>({type:'ghost-pack',play:choice.record},false,signal)
+  if (packed.id!==id) throw new Error('元の記録とクラウドIDが一致しません。')
+  const remote=await api.metadata(id)
+  if (remote && (remote.manifest.raw_sha256!==packed.metadata.manifest.raw_sha256 ||
+      remote.manifest.meta_sha256!==packed.metadata.manifest.meta_sha256))
+    throw new Error('同じIDのクラウド記録と内容が異なります。')
+  if (!remote) {
+    if (choice.storedId) throw new Error('元のクラウド記録を利用できません。')
+    if (!confirm('発行前に元の競技記録を本人専用のクラウドへ保存しますか？ 生ログは共有相手に送られません。'))
+      throw new Error('対戦コードの発行を取り消しました。')
+    if (!(await api.list(0)).cloud_enabled) throw new Error('アカウント画面でクラウド保存に同意してから発行してください。')
+    const upload = () => api.save(packed,(id,metadata,file)=>runJob<Play>({type:'cloud-decode',id,metadata,file},false,signal))
+    if (navigator.locks) await navigator.locks.request('typing-lab:sync:' + owner, {signal}, upload)
+    else await upload()
+    engine?.wake(true)
+  }
+  return api.ghostIssue(id,packed.metadata.manifest.raw_sha256,ttl,timings)
+}
+function startGhost(opponent: GhostOpponent, code?: string) {
+  if (!ready || isLocked()) return
+  try {
+    const prompts=ghostPrompts(opponent.data,settings.preferences)
+    if (code) ticket={id:opponent.id,code}
+    begin(null,prompts,{modes:[opponent.data.discipline],length:null},undefined,opponent)
+  } catch(error) { notify(message(error)) }
+}
+async function rematch(opponent: GhostOpponent) {
+  if (opponent.origin==='local') { startGhost(opponent); return }
+  if (ticket?.id!==opponent.id) { enter('ghost'); notify('再戦する対戦コードを入力してください。'); return }
+  const token=generation
+  const code=ticket.code
+  try {
+    const fresh=decodeGhostShare(await (await ghostAccount()).ghostFetch(code,true))
+    if (fresh.id!==opponent.id) throw new Error('共有記録が変わりました。')
+    if (token===generation) startGhost(fresh,code)
+  } catch(error) { if(token===generation) notify(message(error)) }
+}
+function ghostHistoryScreen() {
+  const token=generation, owner=currentOwner()
+  screen.innerHTML=head('ゴースト対戦履歴','対戦の成績を同じゴーストごとに確認できます。')+
+    '<div class="controls"><button id="ghost-history-back">ゴースト対戦へ</button><label>対戦相手<select id="match-filter"></select></label></div>'+
+    '<div class="metrics" id="match-stats"></div><canvas id="match-chart" class="chart" role="img" aria-label="対戦Scoreの推移"></canvas>'+
+    '<div class="controls"><button id="match-prev">前へ</button><span id="match-page"></span><button id="match-next">次へ</button></div>'+
+    '<div id="match-list"></div>'
+  el('ghost-history-back').onclick=()=>enter('ghost')
+  void sessionsIn(0,Number.MAX_SAFE_INTEGER,'ghost',owner).then(rows=>{
+    if (token!==generation) return
+    const select=el<HTMLSelectElement>('match-filter')
+    const labels=new Map(rows.flatMap(s=>s.ghost ? [[s.ghost.id,s.ghost.name+' · '+s.ghost.id] as [string,string]] : []))
+    select.innerHTML=options([['','すべて'],...labels],ghostHistoryFilter)
+    const canvas=el<HTMLCanvasElement>('match-chart')
+    let offset=0
+    let scored: Session[]=[]
+    function paint() {
+      const visible=rows.filter(s=>!select.value || s.ghost?.id===select.value)
+      scored=visible.filter(s=>s.status==='complete' && s.score!==null && s.ghost?.outcome!=='unscored')
+      const won=scored.filter(s=>s.ghost?.outcome==='win').length
+      el('match-stats').innerHTML=metric('対戦数',String(visible.length))+metric('勝率',percent(scored.length?won/scored.length:null))+
+        metric('判定対象',String(scored.length))
+      canvas.hidden=!scored.length
+      if (!canvas.hidden) chart(canvas,scored,'score')
+      const last=visible.length-offset
+      el('match-list').innerHTML=last ? ghostHistoryTable(visible.slice(Math.max(0,last-25),last)) : empty('対戦記録がありません。')
+      el('match-page').textContent=last ? (offset+1)+'–'+Math.min(offset+25,visible.length)+' / '+visible.length : '0件'
+      el<HTMLButtonElement>('match-prev').disabled=offset===0
+      el<HTMLButtonElement>('match-next').disabled=offset+25>=visible.length
+    }
+    select.onchange=()=>{ghostHistoryFilter=select.value; offset=0; paint()}
+    el('match-prev').onclick=()=>{offset-=25;paint()}
+    el('match-next').onclick=()=>{offset+=25;paint()}
+    el('match-list').onclick=event=>{
+      const btn=(event.target as HTMLElement).closest<HTMLButtonElement>('button')
+      if (!btn) return
+      void (async()=>{
+        try {
+          if (btn.dataset.matchDelete && confirm('この端末の対戦記録を削除しますか？')) {
+            await deleteLocal(btn.dataset.matchDelete,owner)
+            if (token===generation) {cache=null; enter('ghost-history')}
+          }
+          if (btn.dataset.match) {
+            const session=rows.find(row=>row.id===btn.dataset.match)
+            if (!session) return
+            const record=await getPlay(session,owner)
+            if (token===generation) {play=record; resultSaved=true; enter('result')}
+          }
+        } catch(error) { if(token===generation) notify(message(error)) }
+      })()
+    }
+    chartObserver=new ResizeObserver(()=>{if(!canvas.hidden)chart(canvas,scored,'score')})
+    chartObserver.observe(canvas)
+    paint()
+  },error=>{if(token===generation)el('match-list').innerHTML=empty(message(error))})
+}
+
 function home() {
   const competition = launch.mode === 'competition'
   const modeChoices = questionModes.map(mode => [mode, modeLabels[mode] + '（' + competitionCounts[mode] + '問）'] as [string, string])
@@ -334,13 +502,13 @@ screen.addEventListener('click', event => {
   const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-practice]')
   if (button) startPractice({ ...practiceDefaults, targets: [button.dataset.practice!] })
 })
-function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter = questions, previous?: Pick<Session, 'mode' | 'goal' | 'discipline' | 'paceTarget'>) {
+function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter = questions, previous?: Pick<Session, 'mode' | 'goal' | 'discipline' | 'paceTarget'>, opponent?: GhostOpponent) {
   if (!ready || isLocked()) return
-  const mode = practice ? 'practice' : previous?.mode ?? launch.mode
-  const discipline = mode === 'competition' ? previous?.discipline ?? launch.discipline : null
+  const mode = opponent ? 'ghost' : practice ? 'practice' : previous?.mode ?? launch.mode
+  const discipline = opponent?.data.discipline ?? (mode === 'competition' ? previous?.discipline ?? launch.discipline : null)
   const goal = practice ? { unit: 'questions', value: practice.count } as const :
-    previous?.goal ?? (discipline ? { unit: 'questions', value: competitionCounts[discipline] } : { unit: 'keys', value: launch.keys })
-  const target = mode === 'practice' ? null : previous ? previous.paceTarget : launch.ghost ? launch.score : null
+    previous?.goal ?? (opponent ? {unit: 'questions', value: opponent.data.words.length} : discipline ? { unit: 'questions', value: competitionCounts[discipline] } : { unit: 'keys', value: launch.keys })
+  const target = mode === 'practice' || opponent ? null : previous ? previous.paceTarget : launch.ghost ? launch.score : null
   if (target !== null && !validPaceTarget(target)) { notify('目標 Score は正の数を入力してください。'); return }
   if (discipline) filter = { modes: [discipline], length: null }
   const warning = questionWarning(filter)
@@ -350,11 +518,11 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
   try { selected = prepared ?? randomSet(filterDeck(source, filter), Math.random, goal) }
   catch (error) { notify(message(error)); return }
   const rules: RunRules = { mode, discipline, goal, paceTarget: target, sources: filter.modes.map(mode => ({
-    mode, version: source.find(p => p.word.questionMode === mode)!.word.version,
-    standard: Boolean(discipline) || JSON.stringify(rawDecks[mode]) === JSON.stringify(defaultDecks[mode])
+    mode, version: (selected.find(p => p.word.questionMode === mode) ?? source.find(p => p.word.questionMode === mode))!.word.version,
+    standard: !opponent && (Boolean(discipline) || JSON.stringify(rawDecks[mode]) === JSON.stringify(defaultDecks[mode]))
   })) }
   const owner = currentOwner()
-  const auto = owner ? Promise.all([syncMeta(owner),syncOptions(owner)])
+  const auto = owner && !opponent ? Promise.all([syncMeta(owner),syncOptions(owner)])
     .then(([meta,options])=>meta.consent && options.autoSave,()=>false) : Promise.resolve(false)
   engine?.setPlaying(true)
   if (settings.correctSound.enabled || settings.missSound.enabled) void enableAudio()
@@ -366,6 +534,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
   screen.innerHTML = `<section id="play" class="panel arena">
     <div class="arena-top"><span id="play-status" class="arena-status">準備</span><span class="mini-number" id="progress-label" ${showLive || discipline ? '' : 'hidden'}>0 / ${goal.value}</span></div>
     <progress id="progress" ${showLive || discipline ? '' : 'hidden'} max="${goal.value}" value="0" aria-label="${goal.unit === 'questions' ? '完了問題数' : '完了したワードの最短打鍵数'}"></progress>
+    ${opponent ? raceLane(settings.ghostDetails !== false) : ''}
     <div class="arena-center"><div id="counter" class="countdown"></div>
       <div id="prompt" hidden><div id="japanese" class="jp"></div><div id="roman-frame" class="roman-frame">
         <div id="roman-viewport" class="roman-viewport"><div id="roman" class="roma"><span id="typed" class="done"></span><span id="current" class="current"></span><span id="tail"></span></div></div>
@@ -380,7 +549,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
       </div><div class="hint live-note">${practice ? '速度・正確率は完了ワードが対象' : 'スコア・速度・正確率は完了ワードが対象'}</div>
     </div>
     <div class="arena-foot"><span class="hint">${practice ? practiceLabels[practice.style] + ' · ' +
-      esc(practice.targets.map(targetLabel).join(' / ')) : discipline ? '競技 · ' + modeLabels[discipline] : 'カスタム · 最短 ' + goal.value + ' 打鍵'}</span><button id="end-play" type="button" tabindex="-1"><kbd>Esc</kbd> 中断</button></div>
+      esc(practice.targets.map(targetLabel).join(' / ')) : opponent ? 'ゴースト対戦 · ' + modeLabels[opponent.data.discipline] : discipline ? '競技 · ' + modeLabels[discipline] : 'カスタム · 最短 ' + goal.value + ' 打鍵'}</span><button id="end-play" type="button" tabindex="-1"><kbd>Esc</kbd> 中断</button></div>
   </section>`
   const progress = el<HTMLProgressElement>('progress')
   const progressLabel = el('progress-label')
@@ -407,7 +576,9 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
     tail.textContent = rest.slice(1)
     track.update()
   }
-  const currentRecorder = new Recorder(crypto.randomUUID(), Date.now(), performance.timeOrigin, structuredClone(settings), selected, {
+  const recordedSettings = structuredClone(settings)
+  delete recordedSettings.ghostDetails
+  const currentRecorder = new Recorder(crypto.randomUUID(), Date.now(), performance.timeOrigin, recordedSettings, selected, {
     now: () => performance.now(),
     show(word, row) {
       clearTimeout(errorTimer)
@@ -431,6 +602,15 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
     }
   }, practice, structuredClone(filter), rules)
   recorder = currentRecorder
+  function record(checkpoint?: number) {
+    const value = currentRecorder.finish(checkpoint)
+    if (opponent) {
+      value.opponent = opponent
+      value.session.ghost = { id: opponent.id, name: opponent.name, origin: opponent.origin,
+        rivalScore: opponent.data.score, outcome: matchOutcome(value.session, opponent.data) }
+    }
+    return value
+  }
   let unlockDraft: () => void = () => {}
   let draftClosed = false, draftCount = 0, draftWriting = false, idle: number | undefined
   if (navigator.locks) void navigator.locks.request('typing-lab:draft:' + currentRecorder.id, () => {
@@ -442,7 +622,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
         !currentRecorder.results.some(row => row.firstAttemptAt !== null)) return
     const at = performance.now(), count = currentRecorder.events.length
     draftWriting = true
-    void saveDraft(owner,currentRecorder.finish(at),draftCount).then(() => { draftCount=count },() => {}).finally(() => { draftWriting=false })
+    void saveDraft(owner,record(at),draftCount).then(() => { draftCount=count },() => {}).finally(() => { draftWriting=false })
   }
   const checkpointTimer = setInterval(() => {
     if (typeof requestIdleCallback === 'function') { if (idle !== undefined) cancelIdleCallback(idle); idle = requestIdleCallback(snapshot) }
@@ -450,6 +630,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
   },4000)
   const track = attachTypingTrack(currentRecorder, el('roman-viewport'), roman, current, el('input-progress'),
     target === null ? null : el('pace-marker'), target === null ? null : el('pace-live'))
+  const stopRace = opponent ? attachRaceLane(el('race-lane'), currentRecorder, opponent, settings.ghostDetails !== false) : undefined
   if (showLive) {
     const values = fields.map(([id]) => el('live-' + id))
     const updateLive = () => {
@@ -500,8 +681,8 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
     draftClosed = true
     clearInterval(checkpointTimer)
     if (idle !== undefined) cancelIdleCallback(idle)
-    play = currentRecorder.finish()
-    if (play.session.k + play.session.m === 0) {
+    play = record()
+    if (play.session.k + play.session.m === 0 && (!opponent || !currentRecorder.results.length)) {
       unlockDraft(); engine?.setPlaying(false); play = null; enter('home'); notify('有効な入力試行がないため記録しませんでした。'); return
     }
     recordOwner = owner; autoAtStart = auto
@@ -514,6 +695,7 @@ function begin(practice: PracticePlan | null = null, prepared?: Prompt[], filter
       clearTimeout(countTimer)
       clearInterval(liveTimer)
       track.dispose()
+      stopRace?.()
       status.textContent = currentRecorder.reason === 'target' ? '完走' : '中断'
       el<HTMLButtonElement>('end-play').disabled = true
     }
@@ -615,7 +797,7 @@ async function saveResult() {
     resultSaved = true
     cache = null
     const { discipline, status, score: value } = play.session
-    if (discipline && status === 'complete' && value !== null) best[discipline] = Math.max(best[discipline] ?? 0, value)
+    if (play.session.mode === 'competition' && discipline && status === 'complete' && value !== null) best[discipline] = Math.max(best[discipline] ?? 0, value)
   } catch (error) {
     notify('保存できませんでした。' + message(error))
   } finally {
@@ -633,6 +815,7 @@ function resultScreen() {
   const delta = s.status === 'complete' && s.score !== null && s.priorBest !== null ? s.score - s.priorBest : null
   const cut = s.status === 'interrupted' ? interruptSummary(shown) : ''
   const running = pendingSave ? '保存中…' : resultSaved ? '保存済み' : '未保存'
+  if (s.mode === 'ghost') { raceResultScreen(shown, running); return }
   if (s.practice) {
     screen.innerHTML = head('練習結果', practiceLabels[s.practice.style] + ' · ' + reasons[s.reason] + ' · ' + running) +
       '<p class="hint">' + esc(describeQuestions(s.questions)) + '</p>' +
@@ -704,6 +887,36 @@ function resultScreen() {
   }
   bindResultControls(shown)
 }
+function raceResultScreen(shown: Play, running: string) {
+  const opponent = shown.opponent
+  if (!opponent || !shown.session.ghost) {
+    screen.innerHTML = head('対戦結果') + empty('対戦データを読み込めませんでした。')
+    return
+  }
+  screen.innerHTML = ghostResultHTML(shown, running) + `
+    <div class="controls"><button class="primary" id="again" ${pendingSave ? 'disabled' : ''}>再戦</button>
+    <button id="see-history" ${pendingSave ? 'disabled' : ''}>対戦履歴</button><button id="result-replay" ${pendingSave ? 'disabled' : ''}>自分のリプレイ</button>
+    <button id="go-home" ${pendingSave ? 'disabled' : ''}>トップページへ</button>
+    ${!pendingSave && !resultSaved ? '<button id="retry-save">保存を再試行</button><button id="rescue">この対戦を JSON で保存</button>' : ''}</div>`
+  el('again').onclick = () => void rematch(opponent)
+  el('see-history').onclick = () => { ghostHistoryFilter = opponent.id; enter('ghost-history') }
+  el('go-home').onclick = () => enter('home')
+  el('result-replay').onclick = () => void openPlayback(shown)
+  const retry = el('retry-save')
+  if (retry) {
+    retry.onclick = () => void saveResult()
+    el('rescue').onclick = () => download('typing-lab-recovery.json', JSON.stringify(singlePlayBackup(shown)), 'application/json')
+  }
+  for (const button of screen.querySelectorAll<HTMLButtonElement>('[data-race-practice]')) button.onclick = () => {
+    try {
+      const prompt = ghostPrompts(opponent.data, settings.preferences)[Number(button.dataset.racePractice)]
+      if (!prompt) return
+      const target = prompt.graph.display[0].slice(0, 4)
+      const plan: PracticePlan = { ...practiceDefaults, targets: [target], count: 1 }
+      begin(plan, [prompt], { modes: [opponent.data.discipline], length: null })
+    } catch (error) { notify(message(error)) }
+  }
+}
 function resultCloudLine() {
   if (!currentOwner()) return ''
   queueMicrotask(()=>{ if (play) void showResultCloud(play).catch(()=>{}) })
@@ -726,6 +939,7 @@ function resultControls() {
   const disabled = pendingSave ? 'disabled' : ''
   return `<div class="controls"><button class="primary" id="again" ${disabled}>もう一度 <kbd>Space</kbd></button>
     <button id="see-history" ${disabled}>履歴へ</button>
+    ${play && resultSaved && ghostEligible(play.session) ? '<button id="result-ghost">ゴーストを作成</button>' : ''}
     ${play?.session.practice ? '<button id="result-replay" ' + disabled + '>リプレイを開く</button>' : ''}
     ${play?.session.practice ? '<button id="practice-change" ' + disabled + '>練習条件を変更</button>' : ''}
     ${!pendingSave && !resultSaved ? '<button id="retry-save">保存を再試行</button><button id="rescue">このプレーを JSON で保存</button>' : ''}
@@ -734,6 +948,8 @@ function resultControls() {
 function bindResultControls(shown: Play) {
   const plan = shown.session.practice
   el('again').onclick = () => repeatPlay(shown)
+  const share = el('result-ghost')
+  if (share) share.onclick = () => void chooseGhost(shown)
   el('result-replay').onclick = () => void openPlayback(shown)
   const speed = el<HTMLDetailsElement>('result-speed')
   speed.ontoggle = () => {
@@ -762,6 +978,10 @@ function bindResultControls(shown: Play) {
   }
 }
 function repeatPlay(shown: Play) {
+  if (shown.session.mode === 'ghost') {
+    if (shown.opponent) void rematch(shown.opponent)
+    return
+  }
   const plan = shown.session.practice
   const filter = shown.session.questions ?? questions
   if (plan) startPractice(plan, filter)
@@ -776,9 +996,9 @@ function bounds() {
 }
 function dateControls(history = false) {
   return `<div class="controls"><label>記録の種類<select id="analysis-mode">${options([
-    ...(history ? [] : [['measured', '競技とカスタムを横断'] as [string, string]]),
+    ...(history ? [] : [['measured', '競技とカスタムを横断'], ['ghost', 'ゴースト対戦'], ['withGhost', '競技・カスタム・対戦を横断']] as [string, string][]),
     ['competition', '競技'], ['custom', 'カスタム'], ['practice', '練習']],
-    history && analysisMode === 'measured' ? 'competition' : analysisMode)}</select></label>
+    history && ['measured', 'ghost', 'withGhost'].includes(analysisMode) ? 'competition' : analysisMode)}</select></label>
     <label>開始日<input id="date-from" type="date" value="${esc(dateFrom)}"></label>
     <label>終了日<input id="date-to" type="date" value="${esc(dateTo)}"></label><button id="apply-date">適用</button><button id="clear-date">全期間</button></div>`
 }
@@ -800,7 +1020,7 @@ function dates(refresh: () => void) {
 const fullDate = (date: number) => new Date(date).toLocaleString('ja-JP')
 function historyScreen() {
   const token = generation
-  const scope = analysisMode === 'measured' ? 'competition' : analysisMode
+  const scope = analysisMode === 'custom' || analysisMode === 'practice' ? analysisMode : 'competition'
   const official = scope === 'competition'
   const scored = scope !== 'practice'
   const scoreLabel = official ? 'Score' : '参考 Score'
@@ -855,11 +1075,17 @@ function historyScreen() {
       })
       if (token !== generation) return
       if (official) {
-        let record: number | null = null
+        let record: Session | undefined
         for (const s of sessions) if (s.status === 'complete' && s.scoreVersion === SCORE_VERSION && s.score !== null)
-          record = Math.max(record ?? s.score, s.score)
-        el('filtered-best').innerHTML = '<div class="metrics">' + metric('期間内の種目自己ベスト', num(record)) +
-          metric('種目自己ベスト', num(best[historyDiscipline])) + '</div>'
+          if (!record || s.score > record.score!) record = s
+        el('filtered-best').innerHTML = '<div class="metrics">' + metric('期間内の種目自己ベスト', num(record?.score)) +
+          metric('種目自己ベスト', num(best[historyDiscipline])) + '</div>' +
+          (record && ghostEligible(record) ? '<button id="best-ghost">期間内の自己ベストからゴーストを作成</button>' : '')
+        const bestGhost = el('best-ghost')
+        if (bestGhost && record) {
+          const id = record.id
+          bestGhost.onclick = () => void chooseGhost(id)
+        }
       }
       if (!sessions.length) { data.innerHTML = empty('まだ対象期間にプレー記録がありません。'); return }
       const byId = new Map(sessions.map(s => [s.id, s]))
@@ -889,7 +1115,8 @@ function historyScreen() {
         el('history-table').innerHTML = table(['日時', '出題条件', '状態', ...(scored ? [scoreLabel] : ['練習対象']), key === 'score' ? scoreLabel : series[key][0], '詳細'], reversed.slice(cursor, cursor + 25).map(s =>
           [esc(fullDate(s.date)), esc(describeQuestions(s.questions)), s.status === 'complete' ? '完走' : '途中終了', scored ? (s.status === 'complete' ? num(s.score) : '参考 ' + num(s.score)) : esc(s.practice?.targets.map(targetLabel).join(' / ')),
             num(s[key] === null || (key === 'score' || key === 'theoretical') && s.status !== 'complete' ? null : s[key]! * factor),
-            '<button data-play="' + esc(s.id) + '">表示</button> <button data-playback="' + esc(s.id) + '">リプレイ</button> <button data-local-delete="' + esc(s.id) + '">端末から削除</button>']))
+            '<button data-play="' + esc(s.id) + '">表示</button> <button data-playback="' + esc(s.id) + '">リプレイ</button> <button data-local-delete="' + esc(s.id) + '">端末から削除</button>' +
+            (ghostEligible(s) ? ' <button data-history-ghost="' + esc(s.id) + '">ゴーストを作成</button>' : '')]))
         el('history-count').textContent = reversed.length ? (cursor + 1) + '–' + Math.min(cursor + 25, reversed.length) + ' / ' + reversed.length : '0 件'
         el<HTMLButtonElement>('history-back').disabled = cursor === 0
         el<HTMLButtonElement>('history-next').disabled = cursor + 25 >= reversed.length
@@ -909,6 +1136,8 @@ function historyScreen() {
         rkpm: s.rkpm, nrkpm: s.nrkpm, initial_ms: s.initial, first_correct_ms: s.firstCorrect
       }))))
       el('history-table').onclick = async e => {
+        const ghost = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-history-ghost]')
+        if (ghost) { void chooseGhost(ghost.dataset.historyGhost!); return }
         const remove=(e.target as HTMLElement).closest<HTMLButtonElement>('[data-local-delete]')
         if (remove && confirm('この端末の記録を削除します。クラウドの記録は残ります。')) {
           try {
@@ -1282,7 +1511,8 @@ function settingsScreen() {
         <div class="controls"><label>テーマ<select id="theme">${options([['light', 'ライト'], ['dark', 'ダーク'], ['system', '端末に合わせる']], settings.theme)}</select></label>
           <label>開始前のカウントダウン<select id="countdown">${options(Array.from({ length: 6 }, (_, i) =>
             [String(i), i === 0 ? '0秒（すぐ開始）' : i + '秒']), String(settings.countdown))}</select></label>
-          <label><input type="checkbox" id="live-setting" ${settings.live !== false ? 'checked' : ''}> プレー中の暫定成績を表示</label></div>
+          <label><input type="checkbox" id="live-setting" ${settings.live !== false ? 'checked' : ''}> プレー中の暫定成績を表示</label>
+          <label><input type="checkbox" id="ghost-details-setting" ${settings.ghostDetails !== false ? 'checked' : ''}> ゴースト対戦の詳細を表示</label></div>
         <h3>打鍵音</h3>${soundOptions('correct', '正打鍵音')}${soundOptions('miss', 'ミス音')}
         <h3>優先表示するローマ字</h3><div class="preference-grid">${romanOptions(priority)}</div>
         <details class="settings-row"><summary>その他の表記</summary>
@@ -1351,6 +1581,7 @@ function settingsScreen() {
       missSound: { enabled: el<HTMLInputElement>('miss-sound').checked, volume: volume('miss') },
       countdown: Number(el<HTMLSelectElement>('countdown').value),
       live: el<HTMLInputElement>('live-setting').checked,
+      ghostDetails: el<HTMLInputElement>('ghost-details-setting').checked,
       timing: {
         ...Object.fromEntries(thresholds.map(band => [band, el<HTMLInputElement>('threshold-' + band).valueAsNumber])),
         colors: Object.fromEntries(timingBands.map(band => [band, el<HTMLInputElement>('color-' + band).value]))
@@ -1431,7 +1662,7 @@ function settingsScreen() {
   }
 }
 
-enter(location.hash === '#account' ? 'account' : 'home')
+enter(location.hash === '#account' ? 'account' : ghostCodeInput ? 'ghost' : 'home')
 void (async () => {
   try {
     await openDB(null)
@@ -1459,7 +1690,7 @@ void (async () => {
   } catch (error) {
     notify('IndexedDB を使用できません。通常の Edge または Chrome で開いてください。 ' + message(error))
   }
-  if (page === 'home' || page === 'settings' || page === 'practice') enter(page)
+  if (page === 'home' || page === 'settings' || page === 'practice' || page === 'ghost') enter(page)
 })()
 
 async function refreshAccount(owner: string, history = false) {
@@ -1475,12 +1706,13 @@ function updateOwner() {
   const account = startupAuth?.identity
   const owner = account?.confirmed && !account.needsPassword ? account.id : null
   if (owner === currentOwner()) return
-  useOwner(owner); cloudMissing=null; cache=null; best={}
+  useOwner(owner); cloudMissing=null; cache=null; best={}; ghostSource=null; ticket=null; ghostHistoryFilter=''
   engine?.setOwner(owner)
   if (owner) void recoverDrafts(owner).then(()=>refreshAccount(owner,true)).catch(e=>notify(message(e)))
   else void personalBest(null).then(v=>{if(currentOwner()===null)best=v})
   if (recorder) el<HTMLButtonElement>('end-play')?.click()
-  else if (!pendingSave && page !== 'account') { play=null; enter('home') }
+  else if (owner && page === 'account' && ghostLoginReturn) enter('ghost')
+  else if (!pendingSave && page !== 'account') { play=null; enter(page==='ghost' ? 'ghost' : 'home') }
 }
 startupAuth?.watch(updateOwner)
 void startupAuth?.ready.then(updateOwner,()=>{})

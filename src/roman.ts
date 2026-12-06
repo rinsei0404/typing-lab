@@ -94,14 +94,20 @@ export function compileRoman(reading: string, preferences: Record<string, string
   return { edges, min: minimum[0], minimum, display }
 }
 
-type Cursor = { remaining: string; next: number }
+type Cursor = { remaining: string; next: number; start: number }
 export class RomanInput {
   private cursors: Cursor[]
   path = ''
   complete = false
   normalized = 0
   constructor(readonly graph: RomanGraph, private preferredPath?: string) {
-    this.cursors = graph.edges[0].map(e => ({ remaining: e.keys, next: e.next }))
+    this.cursors = graph.edges[0].map(e => ({ remaining: e.keys, next: e.next, start: 0 }))
+  }
+  get readingProgress() {
+    if (this.complete) return this.graph.edges.length - 1
+    let start = this.graph.edges.length - 1
+    for (const cursor of this.cursors) start = Math.min(start,cursor.start)
+    return start
   }
   get candidates() { return [...new Set(this.cursors.map(c => c.remaining[0]))] }
   get display() {
@@ -114,15 +120,20 @@ export class RomanInput {
     if (!matched.length || this.complete) return false
     this.path += key
     const next = new Map<string, Cursor>()
+    const keep = (cursor: Cursor) => {
+      const id = cursor.remaining + ':' + cursor.next
+      const found = next.get(id)
+      if (!found || found.start > cursor.start) next.set(id,cursor)
+    }
     for (const c of matched) {
       if (c.remaining.length > 1) {
         const remaining = c.remaining.slice(1)
-        next.set(remaining + ':' + c.next, { remaining, next: c.next })
+        keep({ remaining, next:c.next, start:c.start })
       } else if (c.next === this.graph.edges.length - 1) {
         this.complete = true
       } else {
         for (const edge of this.graph.edges[c.next]) {
-          next.set(edge.keys + ':' + edge.next, { remaining: edge.keys, next: edge.next })
+          keep({ remaining:edge.keys, next:edge.next, start:c.next })
         }
       }
     }

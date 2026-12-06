@@ -2,7 +2,7 @@ import type { Metrics, WordResult } from './types'
 
 export function ratio(a: number, b: number) { return b > 0 ? a / b : null }
 export type Adjusted = { steps: number; ms: number; misses: number }
-export function adjustedTime(row: WordResult) {
+export function adjustedTime(row: Pick<WordResult,'complete'|'firstAttemptAt'|'lastCorrectAt'|'displayAt'>) {
   if (!row.complete || row.firstAttemptAt === null || row.lastCorrectAt === null) return null
   const start = Math.max(row.displayAt, row.firstAttemptAt)
   return Math.max(0, row.lastCorrectAt - start) + Math.max(0, start - row.displayAt - 1000)

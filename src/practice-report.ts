@@ -78,7 +78,7 @@ function merge(out: Samples, input: Samples) {
 
 export function weaknessReport(plays: Play[], stallMultiplier = timingDefaults.stall) {
   const groups: Samples = new Map()
-  for (const play of plays) if (play.session.mode !== 'practice')
+  for (const play of plays) if (play.session.mode === 'competition' || play.session.mode === 'custom')
     merge(groups, samples(play))
   // Each within-word interval appears once among incoming intervals of single keys.
   const baseline = stats([...groups].flatMap(([key, list]) => key.length === 1 ? list.map(s => s.ms) : []))
@@ -132,7 +132,7 @@ export function practiceReport(play: Play, before: Play[], after: Play[]) {
   const current = samples(play, targets)
   const get = (plays: Play[]) => {
     const result: Samples = new Map()
-    for (const normal of plays) if (normal.session.mode !== 'practice' && normal.session.status === 'complete')
+    for (const normal of plays) if ((normal.session.mode === 'competition' || normal.session.mode === 'custom') && normal.session.status === 'complete')
       merge(result, samples(normal, targets, true))
     return result
   }

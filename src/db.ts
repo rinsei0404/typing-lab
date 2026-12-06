@@ -1,10 +1,10 @@
 import { adjustedTime, score } from './metrics'
 import { eligibleForAuto, emptySync, queueItem, syncDefaults, type Owner, type QueueItem, type SyncMeta, type SyncOptions } from './sync-types'
-import { COMPETITION_RULES_VERSION, defaults, questionModes, SCORE_VERSION, type AnalysisScope, type Play, type QuestionMode, type Session, type Settings, type Word, type WordResult, type KeyEvent, type Fastest } from './types'
+import { COMPETITION_RULES_VERSION, defaults, isMeasuredMode, questionModes, SCORE_VERSION, type AnalysisScope, type Play, type QuestionMode, type Session, type Settings, type Word, type WordResult, type KeyEvent, type Fastest } from './types'
 
 export const DB_NAME = 'typing-lab-v04'
-export const DB_VERSION = 6
-export const dataStores = ['sessions','words','results','events','eventBlocks','fastest']
+export const DB_VERSION = 7
+export const dataStores = ['sessions','words','results','events','eventBlocks','fastest','ghostOpponents']
 const playStores = dataStores
 const opened = new Map<Owner, Promise<IDBDatabase>>()
 let activeOwner: Owner = null
@@ -51,6 +51,7 @@ export function openDB(owner: Owner = activeOwner) {
         if (event.oldVersion) void rebuildFastest(tx).catch(() => { try { tx.abort() } catch { /* Closed. */ } })
       }
       if (event.oldVersion < 6) db.createObjectStore('eventBlocks', { keyPath: ['sessionId','offset'] })
+      if (event.oldVersion < 7) db.createObjectStore('ghostOpponents')
     }
     open.onsuccess = () => {
       open.result.onversionchange = () => { open.result.close(); opened.delete(owner) }
@@ -95,6 +96,7 @@ const eventsPerBlock = 256
 
 function writePlay(tx: IDBTransaction, play: Play, session = play.session) {
   tx.objectStore('sessions').add(session)
+  if (play.opponent) tx.objectStore('ghostOpponents').add(play.opponent,session.id)
   const results = tx.objectStore('results'), blocks = tx.objectStore('eventBlocks')
   for (const row of play.results) results.add(row)
   for (let offset = 0; offset < play.events.length; offset += eventsPerBlock) {
@@ -157,19 +159,24 @@ export async function savePlay(play: Play, owner: Owner = activeOwner, automatic
   return session
 }
 function selectSessions(store: IDBObjectStore, from: number, to: number, mode?: AnalysisScope) {
-  return mode && mode !== 'measured' ? store.index('modeDate').getAll(IDBKeyRange.bound([mode, from], [mode, to])) :
+  return mode && mode !== 'measured' && mode !== 'withGhost' ? store.index('modeDate').getAll(IDBKeyRange.bound([mode, from], [mode, to])) :
     store.index('date').getAll(IDBKeyRange.bound(from, to))
 }
 export async function sessionsIn(from = 0, to = Number.MAX_SAFE_INTEGER, mode?: AnalysisScope, owner: Owner = activeOwner) {
   const db = await openDB(owner)
   const sessions = await request<Session[]>(selectSessions(db.transaction('sessions').objectStore('sessions'), from, to, mode))
-  return mode === 'measured' ? sessions.filter(s => s.mode !== 'practice') : sessions
+  return sessions.filter(s=>inAnalysisScope(s,mode))
+}
+function inAnalysisScope(session: Session, mode?: AnalysisScope) {
+  if (mode === 'measured') return isMeasuredMode(session.mode)
+  if (mode === 'withGhost') return session.mode !== 'practice'
+  return true
 }
 const readStores = ['words','results','events','eventBlocks']
 
 export async function getPlay(session: Session, owner: Owner = activeOwner) {
   const db = await openDB(owner)
-  return readPlay(db.transaction(readStores), session)
+  return readPlay(db.transaction([...readStores,'ghostOpponents']), session, true)
 }
 
 export async function getSession(id: string, owner: Owner = activeOwner) {
@@ -188,33 +195,36 @@ export async function localCloudPage(offset: number, owner: Owner = activeOwner)
     rows.onsuccess = () => {
       const row = rows.result
       if (!row || pages.length === 25) { resolve(pages); return }
-      if (skip) { row.advance(skip); skip = 0; return }
+      if (row.value.mode === 'ghost') { row.continue(); return }
+      if (skip) { skip--; row.continue(); return }
       pages.push(row.value)
       row.continue()
     }
   })
-  const [rows, total] = await Promise.all([result, request(store.count())])
-  return { rows, total }
+  const [rows, total, races] = await Promise.all([result, request(store.count()),
+    request(store.index('modeDate').count(IDBKeyRange.bound(['ghost',0],['ghost',Number.MAX_SAFE_INTEGER])))])
+  return { rows, total:total-races }
 }
 
-async function readPlay(tx: IDBTransaction, session: Session) {
+async function readPlay(tx: IDBTransaction, session: Session, includeOpponent = false): Promise<Play> {
   const [results, blocks] = await Promise.all([
     request<WordResult[]>(tx.objectStore('results').index('session').getAll(session.id)),
     request<EventBlock[]>(tx.objectStore('eventBlocks').getAll(sessionRange(session.id)))
   ])
-  const [words, events] = await Promise.all([
+  const [words, events, opponent] = await Promise.all([
     Promise.all(results.map(r => request<Word>(tx.objectStore('words').get(r.wordId)))),
-    blocks.length ? blocks.flatMap(block => block.events) : request<KeyEvent[]>(tx.objectStore('events').index('session').getAll(session.id))
+    blocks.length ? blocks.flatMap(block => block.events) : request<KeyEvent[]>(tx.objectStore('events').index('session').getAll(session.id)),
+    includeOpponent && session.mode === 'ghost' ? request<Play['opponent']>(tx.objectStore('ghostOpponents').get(session.id)) : undefined
   ])
-  return { session, results, events, words }
+  return { session, results, events, words, ...(opponent ? {opponent} : {}) }
 }
-export async function visitPlays(from: number, to: number, visit: (p: Play, index: number) => void, mode?: AnalysisScope, status: import('./types').PlayStatus = 'all') {
+export async function visitPlays(from: number, to: number, visit: (p: Play, index: number) => void, mode?: AnalysisScope, status: import('./types').PlayStatus = 'all', includeOpponent = false) {
   const db = await openDB()
-  const tx = db.transaction(['sessions', ...readStores])
+  const tx = db.transaction(['sessions', ...readStores, ...(includeOpponent ? ['ghostOpponents'] : [])])
   const sessions = await request<Session[]>(selectSessions(tx.objectStore('sessions'), from, to, mode))
-  for (const [i, session] of sessions.entries()) if ((mode !== 'measured' || session.mode !== 'practice') &&
+  for (const [i, session] of sessions.entries()) if (inAnalysisScope(session,mode) &&
     (status === 'all' || session.status === status))
-    visit(await readPlay(tx, session), i)
+    visit(await readPlay(tx, session, includeOpponent), i)
 }
 export async function clearRecords() {
   const db = await openDB()
@@ -362,6 +372,7 @@ export async function deleteLocalIn(tx: IDBTransaction, ids: readonly string[]) 
     sessions.delete(id); rows.delete(range)
     tx.objectStore('events').delete(range)
     tx.objectStore('eventBlocks').delete(range)
+    tx.objectStore('ghostOpponents').delete(id)
   }
   for (const id of words) if (!await request(rows.index('word').getKey(id))) tx.objectStore('words').delete(id)
   if (rebuild) await rebuildFastest(tx)

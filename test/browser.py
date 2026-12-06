@@ -97,7 +97,7 @@ def check_version_isolation(browser, play):
     page.evaluate("window.seeded")
     expect(page.locator("#begin")).to_be_enabled()
     result = page.evaluate("""() => new Promise((resolve, reject) => {
-      const req = indexedDB.open('typing-lab-v04', 6);
+      const req = indexedDB.open('typing-lab-v04', 7);
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;
@@ -185,7 +185,7 @@ def check_event_blocks_upgrade(browser, folder, play):
 
     def store_counts():
         return page.evaluate("""() => new Promise((resolve,reject) => {
-          const open=indexedDB.open('typing-lab-v04',6);
+          const open=indexedDB.open('typing-lab-v04',7);
           open.onerror=()=>reject(open.error);
           open.onsuccess=()=>{
             const db=open.result, tx=db.transaction(['events','eventBlocks']);

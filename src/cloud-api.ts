@@ -63,6 +63,12 @@ export function cloudApi(config: CloudConfig, user: { id: string; token: string 
   return {
     list: (offset: number) => rpc<CloudList>('list_plays', { p_offset: offset }),
     changes: (after: number) => rpc<SyncFeed>('sync_changes', {p_after: after}),
+    metadata: (id: string) => rpc<CloudMetadata | null>('get_play', { p_id: id }),
+    ghostIssue: (id: string, hash: string, ttl: string, timings: unknown) =>
+      rpc<unknown>('ghost_issue', { p_id: id, p_raw_sha: hash, p_ttl: ttl, p_timings: timings }),
+    ghostFetch: (code: string, download: boolean) => rpc<unknown>('ghost_fetch', { p_code: code, p_download: download }),
+    ghostList: () => rpc<unknown>('ghost_list', {}),
+    ghostRevoke: (id: string) => rpc<void>('ghost_revoke', { p_id: id }),
     profile: (name: string) => rpc<void>('set_profile', { p_name: name }),
     consent: (enabled: boolean) => rpc<void>('cloud_consent', { p_enabled: enabled }),
     async save(prepared: CloudPrepared, verify: (id: string, metadata: CloudMetadata, file: Blob) => Promise<unknown>) {

@@ -2,15 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { performance } from 'node:perf_hooks'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import { localCloudDatabase } from './cloud-postgres.mjs'
 
 const compiled = await build({
   stdin: { contents: ['roman', 'metrics', 'play', 'words', 'analysis', 'backup', 'db', 'types', 'replay', 'practice', 'practice-report', 'pace', 'stability',
-    'motion', 'playback', 'occurrences', 'cloud-format', 'completion', 'sync-types']
+    'motion', 'playback', 'occurrences', 'cloud-format', 'completion', 'sync-types', 'ghost']
     .map(m => "export * from './src/" + m + "'").join('\n'), resolveDir: process.cwd() },
   write: false, bundle: true, platform: 'node', format: 'esm'
 })
@@ -26,7 +28,8 @@ const {
   practiceSet, practiceReport, weaknessReport, competitionCounts, activePaceTime, paceGaps, paceReport,
   createStability, distribution, stallStats, createContext, BACKUP_VERSION, wordPace, makePlayback, loopTime, after, jump,
   buildMotion, createRollover, transition, concurrency, speedSeries, createOccurrences, prepareCloudPlay, decodeCloudPlay, cloudId, logLimit,
-  createCompletion, eligibleForAuto, retryState, syncDefaults
+  createCompletion, eligibleForAuto, retryState, syncDefaults, extractGhost, ghostPrompts, ghostCode, ghostEligible,
+  raceClock, validateGhost, compareScore, matchOutcome, singlePlayBackup, isMeasuredMode
 } = await import(pathToFileURL(bundle))
 const graph = word => compileRoman(word)
 function type(word, input, preferences) {
@@ -144,6 +147,284 @@ test('指標の式、かさ増し耐性と欠損', () => {
   assert.equal(score(2, 2, 0, 200, { steps: 1, ms: 0, misses: 0 }).score, null)
   assert.deepEqual(stats([100, 200, 300, null]), { count: 3, avg: 200, median: 200, p90: 280, sd: Math.sqrt(20_000 / 3), min: 100, max: 300 })
 })
+
+function ghostFixture(discipline, opponent = undefined, legacy = undefined) {
+  const count = competitionCounts[discipline]
+  const prompts = opponent ? ghostPrompts(opponent.data, { 'し': 'shi' }) :
+    (legacy?.prepareDeck ?? prepareDeck)((legacy?.defaultDecks ?? defaultDecks)[discipline], {}, discipline).slice(0, count)
+  const mode = opponent ? 'ghost' : 'competition'
+  const questions = { modes: [discipline], length: null }
+  const rules = { mode, discipline, goal: { unit: 'questions', value: count }, paceTarget: null,
+    sources: [{ mode: discipline, version: prompts[0].word.version, standard: !opponent }] }
+  let time = legacy ? 86012647.11234215 : 2000.25
+  const r = new (legacy?.Recorder ?? Recorder)('ghost-test-' + (legacy?.GAME_VERSION ?? '') + mode, 1700000000000, 0,
+    legacy?.defaults ?? defaults, prompts,
+    { now: () => time, show() {} }, null, questions, rules)
+  function tap(key, delay) {
+    time += delay + (legacy ? 0.0137281 : 0)
+    const input = { key, code: 'Key:' + key, time, handledAt: time,
+      composing: false, shift: false, ctrl: false, alt: false, meta: false, repeat: false }
+    r.capture('keydown', input)
+    r.capture('keyup', input)
+  }
+  r.begin()
+  for (const [index, prompt] of prompts.entries()) {
+    tap('@', index === 0 ? 1200.5 : 80)
+    for (const [i, key] of [...prompt.graph.display[0]].entries()) tap(key, i === 1 ? 520 : 75.125)
+  }
+  return r.finish()
+}
+
+test('競技4種目のゴーストスナップショット、初打鍵ミス、停滞、レース全体時刻', t => {
+  for (const mode of Object.keys(competitionCounts)) {
+    const play = ghostFixture(mode)
+    assert.equal(play.session.status, 'complete')
+    assert.ok(ghostEligible(play.session))
+    const ghost = extractGhost(play)
+    assert.equal(ghost.discipline, mode)
+    assert.equal(ghost.score, play.session.score)
+    assert.equal(ghost.words.length, competitionCounts[mode])
+    assert.deepEqual(ghostPrompts(ghost).map(p => p.word.id), play.words.map(w => w.id))
+    const archived = structuredClone(ghost)
+    archived.words[0].version = 'past-deck'
+    archived.words[0].text = '保存当時の問題'
+    const [oldPrompt] = ghostPrompts(validateGhost(archived))
+    assert.equal(oldPrompt.word.version, 'past-deck')
+    assert.equal(oldPrompt.word.text, '保存当時の問題')
+    assert.equal(oldPrompt.word.reading, ghost.words[0].reading)
+    assert.equal(ghost.words[0].firstAttemptAt, 1200.5)
+    assert.deepEqual(ghost.words[0].misses, [1200.5])
+    assert.equal(ghost.words[0].progress[0][0], 1275.625)
+    assert.equal(ghost.words[0].progress[1][0], 1795.625)
+    assert.equal(ghost.words.at(-1).lastCorrectAt, play.session.elapsed)
+    const packedBytes = Buffer.byteLength(JSON.stringify(ghost))
+    const sample = raceClock(ghost)
+    const start = performance.now()
+    for (let i = 0; i <= 2500; i++) sample(ghost.elapsed * i / 2500)
+    t.diagnostic(mode + ': ' + packedBytes + ' B JSON, 2501 clock samples in ' + (performance.now() - start).toFixed(2) + ' ms')
+    const clock = raceClock(ghost)
+    assert.equal(clock(1200).missed, false)
+    assert.equal(clock(1210).missed, true)
+    assert.equal(clock(1300).total, clock(1500).total)
+    assert.equal(clock(ghost.words[0].lastCorrectAt).order, 1)
+    assert.equal(clock(ghost.elapsed).total, 1)
+    assert.equal(clock(ghost.elapsed).score, ghost.score)
+    const bad = structuredClone(ghost)
+    bad.words[0].misses = [{ time: 1200.5, key: '@' }]
+    assert.throws(() => validateGhost(bad), /形式/)
+    assert.equal(Object.hasOwn(ghost, 'events'), false)
+    assert.equal(Object.hasOwn(ghost.words[0], 'path'), false)
+    for (const invalidMode of ['ghost', 'custom', 'practice'])
+      assert.equal(ghostEligible({ ...play.session, mode: invalidMode }), false)
+  }
+})
+
+test('同じ読みの別経路とScore丸め、棄権・対戦専用バックアップ', () => {
+  const short = new RomanInput(compileRoman('しん'))
+  const long = new RomanInput(compileRoman('しん', { 'し': 'shi' }))
+  assert.equal(short.push('s'), true)
+  assert.equal(long.push('s'), true)
+  assert.equal(long.push('h'), true)
+  assert.equal(short.readingProgress, long.readingProgress)
+  assert.equal(short.push('i'), true)
+  assert.equal(long.push('i'), true)
+  assert.equal(short.readingProgress, 1)
+  assert.equal(short.readingProgress, long.readingProgress)
+  assert.equal(compareScore(100.002, 100.004), 0)
+  assert.equal(compareScore(100.002, 100.006), -1)
+  assert.equal(compareScore(null, 100.006), null)
+  assert.equal(ghostCode('  k7mx-92rt-w4pn  '), 'K7MX92RTW4PN')
+  assert.equal(ghostCode('k7mx-02rt-w4pn'), null)
+  const original = ghostFixture('long')
+  const opponent = { id: 'local:' + original.session.id, name: 'テスト', origin: 'local', data: extractGhost(original) }
+  const race = ghostFixture('long', opponent)
+  race.opponent = opponent
+  race.session.ghost = { id: opponent.id, name: opponent.name, origin: opponent.origin,
+    rivalScore: opponent.data.score, outcome: matchOutcome(race.session, opponent.data) }
+  assert.equal(matchOutcome({ ...race.session, status: 'interrupted' }, opponent.data), 'forfeit')
+  assert.equal(matchOutcome({ ...race.session, score: null }, opponent.data), 'unscored')
+  assert.equal(matchOutcome({ ...race.session, score: opponent.data.score + 1, elapsed: opponent.data.elapsed + 100 }, opponent.data), 'win')
+  assert.equal(isMeasuredMode(race.session.mode), false)
+  assert.equal(eligibleForAuto(race.session, { ...syncDefaults, autoSave: true }), false)
+  const json = singlePlayBackup(race)
+  assert.deepEqual(JSON.parse(json).plays, [])
+  assert.deepEqual(parseBackup(json), [race])
+  const tampered = JSON.parse(json)
+  tampered.ghostPlays[0].session.ghost.outcome = 'forfeit'
+  assert.throws(() => parseBackup(JSON.stringify(tampered)), /形式/)
+})
+
+
+async function legacyGhostSource(revision) {
+  const git = promisify(execFile)
+  const modules = ['play','words','types','cloud-format']
+  const { outputFiles } = await build({ stdin: { contents: modules.map(m => "export * from './src/" + m + "'").join('\n') },
+    write: false, bundle: true, platform: 'node', format: 'esm',
+    plugins: [{ name: 'release-commit', setup(builder) {
+      builder.onResolve({ filter: /^\./ }, ({ path, importer }) => {
+        const location = posix.join(posix.dirname(importer || 'entry.ts'),path)
+        return { path: posix.extname(location) ? location : location + '.ts', namespace: 'release' }
+      })
+      builder.onLoad({ filter: /.*/, namespace: 'release' }, async ({ path }) => ({
+        contents: (await git('git',['show',revision + ':' + path], { maxBuffer: 2 * 1024 * 1024 })).stdout,
+        loader: path.endsWith('.json') ? 'json' : 'ts'
+      }))
+    }}]
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'))
+}
+
+test('PostgreSQLのゴースト発行・認証・権限・期限・解除・元記録削除・取得制限', async t => {
+  const db = await localCloudDatabase()
+  t.after(() => db.close())
+  for (const file of ['202612020002_typing_lab_sync.sql','202612020003_typing_lab_ghosts.sql'])
+    await db.exec(await readFile(new URL('../supabase/migrations/' + file,import.meta.url),'utf8'))
+  const owner = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+  const reader = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'
+  const unconfirmed = 'cccccccc-cccc-4ccc-cccc-cccccccccccc'
+  const value = async (sql,args) => Object.values((await db.query(sql,args)).rows[0] ?? {})[0]
+  const actor = async (role, id = '') => {
+    await db.exec('reset role; set role ' + role)
+    await db.query("select set_config('request.jwt.claim.sub',$1,false)",[id])
+  }
+  await db.query('insert into auth.users values ($1,now()),($2,now()),($3,null)',[owner,reader,unconfirmed])
+  const source = ghostFixture('long')
+  const data = extractGhost(source)
+  const { id,metadata,file } = await prepareCloudPlay(source)
+  const hash = metadata.manifest.raw_sha256
+  const timings = data.words.map(({progress,misses}) => ({progress,misses}))
+  const issue = (ttl,digest = hash,payload = timings) =>
+    value('select public.typing_lab_ghost_issue($1,$2,$3,$4)',[id,digest,ttl,JSON.stringify(payload)])
+  const list = () => value('select public.typing_lab_ghost_list()')
+  const fetch = (code, download = false) => value('select public.typing_lab_ghost_fetch($1,$2)',[code,download])
+  const revoke = id => db.query('select public.typing_lab_ghost_revoke($1)',[id])
+
+  await actor('anon')
+  await assert.rejects(issue('7d'), /permission denied/)
+  await assert.rejects(fetch('K7MX92RTW4PN',true), /permission denied/)
+  await actor('authenticated', unconfirmed)
+  await assert.rejects(issue('7d'), /confirmed account required/)
+  await assert.rejects(fetch('K7MX92RTW4PN'), /confirmed account required/)
+  await actor('authenticated', owner)
+  await db.query('select public.typing_lab_cloud_consent(true)')
+  await db.query("select public.typing_lab_set_profile('試験用の表示名')")
+  assert.equal(await value('select public.typing_lab_prepare_play($1,$2,$3,$4,$5)',[id,...[
+    metadata.session,metadata.words,metadata.results,metadata.manifest].map(x => JSON.stringify(x))]),'pending')
+  assert.deepEqual(await issue('7d'),{error:'source-unavailable'})
+  const object = owner + '/' + id + '.json.gz'
+  await db.query("insert into storage.objects values ('typing-lab-logs',$1,$2,$3)",
+    [object,owner,JSON.stringify({size:file.size,mimetype:'application/gzip'})])
+  await db.query('select public.typing_lab_finish_play($1,$2)',[id,file.size])
+  assert.deepEqual(await issue('invalid'),{error:'invalid-issue'})
+  assert.deepEqual(await issue('7d','0'.repeat(64)),{error:'source-unavailable'})
+  assert.deepEqual(await issue('7d',hash,[{...timings[0],key:'private'},timings[1]]),{error:'invalid-issue'})
+  await db.exec('reset role')
+  assert.equal(await value("select hits from public.typing_lab_ghost_rate where user_id=$1 and action='issue'",[owner]),4,
+    'All four rejected RPC requests must be counted')
+  await actor('authenticated',owner)
+  const expired = await issue('1d')
+  const revocable = await issue('7d')
+  const altered = structuredClone(timings)
+  altered[0].progress[1][0] += 1
+  const deleted = await issue('30d',hash,altered)
+  const artificial = await fetch(deleted.code,true)
+  assert.equal(artificial.data.words[0].progress[1][0],altered[0].progress[1][0])
+  assert.notEqual(artificial.data.words[0].progress[1][0],data.words[0].progress[1][0])
+  const unlimited = await issue('forever')
+  const codes = [expired,revocable,deleted,unlimited].map(x=>x.code)
+  assert.equal(new Set(codes).size,4)
+  assert.ok(codes.every(x=>/^[A-HJ-NP-Z2-9]{12}$/.test(x)))
+  assert.equal(unlimited.summary.expiresAt,null)
+  assert.ok(Date.parse(expired.summary.expiresAt)<Date.parse(revocable.summary.expiresAt))
+  assert.ok(Date.parse(revocable.summary.expiresAt)<Date.parse(deleted.summary.expiresAt))
+  assert.equal((await list()).length,4)
+
+  await actor('authenticated',reader)
+  assert.deepEqual(await issue('7d'),{error:'source-unavailable'})
+  await assert.rejects(db.query('select * from public.typing_lab_ghost_shares'), /permission denied/)
+  await assert.rejects(db.query('select * from public.typing_lab_ghost_rate'), /permission denied/)
+  await assert.rejects(db.query('update public.typing_lab_ghost_shares set payload=null'), /permission denied/)
+  await assert.rejects(db.query('select typing_lab_internal.ghost_code()'), /permission denied/)
+  await assert.rejects(db.query('select typing_lab_internal.ghost_issue($1,$2,$3,$4,$5)',[owner,id,hash,'7d',JSON.stringify(timings)]), /permission denied/)
+  assert.deepEqual(await list(),[])
+  await revoke(revocable.summary.id)
+  assert.equal(await value('select public.typing_lab_get_play($1)',[id]),null)
+  assert.equal(await value("select count(*)::int from storage.objects where name=$1",[object]),0)
+  const decorated = '  ' + revocable.code.toLowerCase().match(/.{4}/g).join('-') + '  '
+  assert.deepEqual(await fetch(decorated),{summary:revocable.summary})
+  assert.deepEqual(await fetch(decorated,true),{summary:revocable.summary,data})
+  assert.deepEqual(await fetch(expired.code),{summary:expired.summary})
+  assert.deepEqual(await fetch(deleted.code),{summary:deleted.summary})
+  assert.deepEqual(await fetch('000000000000',true),{error:'unavailable'})
+
+  if (process.env.TYPING_LAB_TEST_RELEASE_HISTORY === '1') {
+    for (const [release,revision] of [['0.6.0','9725a65'],['0.6.1','92044c6']]) {
+      await t.test('公開済みv' + release + 'のRecorderとgzipから再現', async () => {
+        const legacy = await legacyGhostSource(revision)
+        const oldPlay = ghostFixture('long',undefined,legacy)
+        assert.equal(oldPlay.session.gameVersion,release)
+        const [fromBackup] = parseBackup(JSON.stringify({format:'typing-lab',version:BACKUP_VERSION,plays:[oldPlay]}))
+        const old = await legacy.prepareCloudPlay(oldPlay)
+        const decoded = await decodeCloudPlay(old.id,old.metadata,old.file)
+        const reencoded = await prepareCloudPlay(decoded)
+        assert.deepEqual(reencoded.metadata.manifest,old.metadata.manifest)
+        const replay = extractGhost(decoded)
+        assert.deepEqual(replay,extractGhost(fromBackup))
+        assert.ok(!Number.isInteger(oldPlay.session.start * 1000) && !Number.isInteger(replay.elapsed * 1000))
+        const args = [old.id,...[old.metadata.session,old.metadata.words,old.metadata.results,old.metadata.manifest].map(x=>JSON.stringify(x))]
+        await actor('authenticated',owner)
+        assert.equal(await value('select public.typing_lab_prepare_play($1,$2,$3,$4,$5)',args),'pending')
+        const name = owner + '/' + old.id + '.json.gz'
+        await db.query("insert into storage.objects values ('typing-lab-logs',$1,$2,$3)",
+          [name,owner,JSON.stringify({size:old.file.size,mimetype:'application/gzip'})])
+        await db.query('select public.typing_lab_finish_play($1,$2)',[old.id,old.file.size])
+        const oldTimings = replay.words.map(({progress,misses})=>({progress,misses}))
+        const share = await value('select public.typing_lab_ghost_issue($1,$2,$3,$4)',
+          [old.id,old.metadata.manifest.raw_sha256,'7d',JSON.stringify(oldTimings)])
+        assert.deepEqual(await fetch(share.code,true),{summary:share.summary,data:replay})
+        await revoke(share.summary.id)
+        assert.equal(await value('select public.typing_lab_begin_delete($1)',[old.id]),true)
+        await db.query("delete from storage.objects where name=$1",[name])
+        await db.query('select public.typing_lab_finish_delete($1)',[old.id])
+      })
+    }
+  }
+
+  await db.exec('reset role')
+  await db.query("update public.typing_lab_ghost_shares set expires_at=now()-interval '1 second' where id=$1",[expired.summary.id])
+  const getExpiry = () => value('select payload is not null from public.typing_lab_ghost_shares where id=$1',[expired.summary.id])
+  await actor('authenticated',reader)
+  assert.deepEqual(await fetch(expired.code,true),{error:'unavailable'})
+  await db.exec('reset role')
+  assert.equal(await getExpiry(),true)
+  const maintenance = await readFile(new URL('../supabase/maintenance/purge_expired_ghost_payloads.sql',import.meta.url),'utf8')
+  assert.equal((await db.exec(maintenance)).at(-2).rows[0].purged_payloads,1)
+  assert.equal((await db.exec(maintenance)).at(-2).rows[0].purged_payloads,0)
+  assert.equal(await getExpiry(),false)
+  assert.equal(await value('select code from public.typing_lab_ghost_shares where id=$1',[expired.summary.id]),expired.code)
+  assert.equal(await value('select count(*)::int from public.typing_lab_ghost_shares where payload is not null'),3)
+  await actor('authenticated',owner)
+  await revoke(revocable.summary.id)
+  assert.equal((await list()).length,2)
+  await actor('authenticated',reader)
+  assert.deepEqual(await fetch(expired.code,true),{error:'unavailable'})
+  assert.deepEqual(await fetch(revocable.code,true),{error:'unavailable'})
+  await actor('authenticated',owner)
+  assert.equal(await value('select public.typing_lab_begin_delete($1)',[id]),true)
+  assert.deepEqual(await list(),[])
+  await actor('authenticated',reader)
+  assert.deepEqual(await fetch(deleted.code,true),{error:'unavailable'})
+  for (let i=9; i<60; i++) assert.deepEqual(await fetch('000000000000'),{error:'unavailable'})
+  assert.deepEqual(await fetch(deleted.code,true),{error:'limited'})
+  await actor('authenticated',owner)
+  await db.query("delete from storage.objects where name=$1",[object])
+  await db.query('select public.typing_lab_finish_delete($1)',[id])
+  await db.exec('reset role')
+  assert.equal(await value('select count(*)::int from public.typing_lab_ghost_shares'),0)
+  await db.query('delete from auth.users where id=$1',[reader])
+  assert.equal(await value('select count(*)::int from public.typing_lab_ghost_rate where user_id=$1',[reader]),0)
+})
+
 function fixture() {
   let now = 0
   const deck = prepareDeck({ version: 'test', words: [{ text: '一', reading: 'abca' }, { text: '二', reading: 'bcab' }] }, {})

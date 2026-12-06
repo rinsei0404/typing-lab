@@ -17,6 +17,7 @@ const pick = <T extends object, K extends keyof T>(value: T, ...keys: K[]): Pick
 
 function approvedPlay(play: Play): Play {
   const s = play.session
+  if (s.mode === 'ghost') throw new Error('ゴースト対戦の打鍵ログは端末内に保存されます。')
   const session = {
     ...pick(s, 'id', 'date', 'status', 'mode', 'discipline', 'competitionVersion', 'paceTarget', 'reason', 'elapsed', 'n', 'k', 'm',
       'gameVersion', 'scoreVersion', 'romanVersion', 'start', 'end', 'timeOrigin', 'initial', 'firstCorrect', 'rkpm', 'nrkpm',
