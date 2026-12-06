@@ -29,7 +29,7 @@ const {
   createStability, distribution, stallStats, createContext, BACKUP_VERSION, wordPace, makePlayback, loopTime, after, jump,
   buildMotion, createRollover, transition, concurrency, speedSeries, createOccurrences, prepareCloudPlay, decodeCloudPlay, cloudId, logLimit,
   createCompletion, eligibleForAuto, retryState, syncDefaults, extractGhost, ghostPrompts, ghostCode, ghostEligible,
-  raceClock, validateGhost, compareScore, matchOutcome, singlePlayBackup, isMeasuredMode,
+  raceClock, validateGhost, validateSharedGhost, compareScore, matchOutcome, singlePlayBackup, isMeasuredMode,
   wordRaceClock, readingOffsets, roundResult, roundSummary, raceSettingsFrom
 } = await import(pathToFileURL(bundle))
 const graph = word => compileRoman(word)
@@ -147,6 +147,34 @@ test('指標の式、かさ増し耐性と欠損', () => {
   assert.equal(score(1, 1, 0, 200, { steps: 0, ms: 0, misses: 0 }).anwpm, null)
   assert.equal(score(2, 2, 0, 200, { steps: 1, ms: 0, misses: 0 }).score, null)
   assert.deepEqual(stats([100, 200, 300, null]), { count: 3, avg: 200, median: 200, p90: 280, sd: Math.sqrt(20_000 / 3), min: 100, max: 300 })
+})
+
+test('共有ゴーストの時刻の丸めを復元し、生の打鍵順序と範囲は厳密に検証する', () => {
+  const original = extractGhost(ghostFixture('words'))
+  const rounded = structuredClone(original)
+  const rounding = 4.36557456851006e-11
+  rounded.words[0].firstAttemptAt += rounding
+  rounded.words[0].lastCorrectAt -= rounding
+  rounded.words[1].displayAt -= rounding
+  rounded.words.at(-1).lastCorrectAt -= rounding
+  rounded.elapsed += rounding
+
+  assert.throws(() => validateGhost(rounded), /形式/)
+  assert.deepEqual(validateSharedGhost(rounded), original)
+
+  const corruptions = [
+    ghost => { ghost.words[0].displayAt = rounding },
+    ghost => { ghost.words[0].firstAttemptAt += 0.001 },
+    ghost => { ghost.words[1].displayAt -= 0.001 },
+    ghost => { ghost.words[0].progress.reverse() },
+    ghost => { ghost.words[0].misses[0] = -rounding },
+    ghost => { ghost.elapsed += 0.001 }
+  ]
+  for (const corrupt of corruptions) {
+    const invalid = structuredClone(rounded)
+    corrupt(invalid)
+    assert.throws(() => validateSharedGhost(invalid), /形式/)
+  }
 })
 
 function ghostFixture(discipline, opponent = undefined, legacy = undefined) {

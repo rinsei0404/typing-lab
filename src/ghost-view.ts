@@ -1,5 +1,5 @@
 import type { Session } from './types'
-import { displayGhostCode, ghostCode, ghostEligible, isRaceMode, raceModeLabels, validateGhost, validateGhostSummary,
+import { displayGhostCode, ghostCode, ghostEligible, isRaceMode, raceModeLabels, validateSharedGhost, validateGhostSummary,
   type GhostOpponent, type GhostSummary, type RaceMode } from './ghost'
 import { esc, empty, head, metric, num, options, percent, table } from './view'
 import { modeLabels } from './words'
@@ -42,7 +42,7 @@ function share(raw: unknown): Share {
 export function decodeGhostShare(raw: unknown, expected?: GhostSummary): GhostOpponent {
   const value=packet(raw)
   const summary=validateGhostSummary(value.summary)
-  const data=validateGhost(value.data)
+  const data=validateSharedGhost(value.data)
   if ((expected && expected.id!==summary.id) || summary.discipline!==data.discipline || summary.count!==data.words.length ||
       summary.date!==data.date || summary.score!==data.score || summary.anwpm!==data.anwpm || summary.nAccuracy!==data.nAccuracy)
     throw new Error('対戦データの概要と内容が一致しません。')

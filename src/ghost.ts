@@ -148,6 +148,39 @@ export function validateGhost(raw: unknown): GhostData {
   return raw as unknown as GhostData
 }
 
+// PostgreSQL can round derived float8 JSON fields to 15 significant digits.
+// For the seven-day limit this changes the timestamp by less than one nanosecond.
+const storageRoundingMs = 0.000001
+function matchesStoredTime(value: unknown, recorded: number) {
+  return finite(value,GHOST_MAX_TIME) && Math.abs(value-recorded) <= storageRoundingMs
+}
+
+export function validateSharedGhost(raw: unknown): GhostData {
+  if (!object(raw) || !finite(raw.elapsed,GHOST_MAX_TIME) || raw.elapsed === 0 ||
+      !Array.isArray(raw.words) || raw.words.length > competitionCounts.words) throw invalid()
+  let priorEnd = 0
+  const words = raw.words.map((word,index)=>{
+    if (!object(word) || !Array.isArray(word.progress) || !Array.isArray(word.misses) ||
+        !finite(word.displayAt,GHOST_MAX_TIME) || (index === 0 && word.displayAt !== 0)) throw invalid()
+    const firstPoint = word.progress[0]
+    const lastPoint = word.progress.at(-1)
+    const firstMiss = word.misses.length ? word.misses[0] : Infinity
+    if (!Array.isArray(firstPoint) || !finite(firstPoint[0],GHOST_MAX_TIME) ||
+        !Array.isArray(lastPoint) || !finite(lastPoint[0],GHOST_MAX_TIME) ||
+        (word.misses.length > 0 && !finite(firstMiss,GHOST_MAX_TIME))) throw invalid()
+    const firstAttemptAt = Math.min(firstPoint[0],firstMiss)
+    const lastCorrectAt = lastPoint[0]
+    if (firstAttemptAt < priorEnd || !matchesStoredTime(word.firstAttemptAt,firstAttemptAt) ||
+        !matchesStoredTime(word.lastCorrectAt,lastCorrectAt)) throw invalid()
+    const displayAt = Math.max(priorEnd,Math.min(word.displayAt,firstAttemptAt))
+    if (!matchesStoredTime(word.displayAt,displayAt)) throw invalid()
+    priorEnd = lastCorrectAt
+    return {...word,displayAt,firstAttemptAt,lastCorrectAt}
+  })
+  if (!matchesStoredTime(raw.elapsed,priorEnd)) throw invalid()
+  return validateGhost({...raw,elapsed:priorEnd,words})
+}
+
 export function validateGhostSummary(raw: unknown): GhostSummary {
   if (!object(raw) || !text(raw.id,200) || !text(raw.name,80) ||
       (raw.expiresAt !== null && (!text(raw.expiresAt,60) || !Number.isFinite(Date.parse(raw.expiresAt)))) ||

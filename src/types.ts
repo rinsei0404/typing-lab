@@ -1,6 +1,6 @@
 import type { GhostMatch, GhostOpponent, RaceSettings } from './ghost'
 
-export const GAME_VERSION = '0.6.2.1'
+export const GAME_VERSION = '0.6.2.2'
 export const SCORE_VERSION = '2'
 export const ROMAN_VERSION = '1'
 export const TARGET = 300

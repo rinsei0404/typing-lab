@@ -43,7 +43,7 @@ def offline(browser, folder):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(URL)
-    expect(page.locator(".foot-version")).to_have_text("/ v0.6.2.1")
+    expect(page.locator(".foot-version")).to_have_text("/ v0.6.2.2")
     settings(page, details=False)
     original_first, normal = make_source(page)
     page.locator("#result-ghost").click()
@@ -79,7 +79,7 @@ def offline(browser, folder):
     raced, forfeit = data["ghostPlays"]
     assert raced["session"]["mode"] == forfeit["session"]["mode"] == "ghost"
     assert raced["session"]["ghost"]["raceMode"] == forfeit["session"]["ghost"]["raceMode"] == "word"
-    assert raced["session"]["gameVersion"] == "0.6.2.1"
+    assert raced["session"]["gameVersion"] == "0.6.2.2"
     assert raced["session"]["theoretical"] is None and raced["session"]["priorBest"] is None
     assert forfeit["session"]["ghost"]["outcome"] == "forfeit"
     assert [r["wordId"] for r in raced["results"]] == [r["wordId"] for r in normal_record["results"]]
@@ -146,6 +146,10 @@ def timed_ghost(packet, first_text):
     n = first["min"] + second["min"]
     packet["data"].update(m=1, elapsed=second["lastCorrectAt"], nAccuracy=n/(n+1))
     packet["summary"]["nAccuracy"] = packet["data"]["nAccuracy"]
+    # Simulate PostgreSQL's rounding of derived float8 fields in the RPC response.
+    first["firstAttemptAt"] += 4.36557456851006e-11
+    first["lastCorrectAt"] -= 4.36557456851006e-11
+    packet["data"]["elapsed"] += 4.36557456851006e-11
 
 
 def tap_current(page, limit):
